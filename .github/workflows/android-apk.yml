@@ -30,7 +30,7 @@ jobs:
           cache: npm
 
       - name: Install dependencies
-        run: npm install
+        run: npm ci
 
       - name: Normalize and validate app URL
         shell: bash
@@ -64,12 +64,6 @@ jobs:
         uses: android-actions/setup-android@v4
         with:
           packages: 'platform-tools platforms;android-36 build-tools;36.0.0'
-
-      - name: Restore stable debug signing key
-        run: |
-          mkdir -p "$HOME/.android"
-          base64 --decode .github/debug-signing/debug.keystore.b64 > "$HOME/.android/debug.keystore"
-          chmod 600 "$HOME/.android/debug.keystore"
 
       - name: Build debug APK
         working-directory: android
