@@ -20,7 +20,7 @@ import {
   loadCloudReadingHistory, saveCloudReadingHistory,
 } from '@/lib/cloudPreferences';
 import DetectedGlossaryModal, { DetectedGlossaryItem } from '@/components/DetectedGlossaryModal';
-import { fetchWithNativeBrowser, prefetchWithNativeBrowser, prefersNativeBrowser, rememberNativeBrowser } from '@/lib/nativeBrowserFetch';
+import { fetchChapterContent, runOnce } from '@/lib/chapterFetch';
 import { escapeReaderText, restoreCachedReaderContent, extractCopyText, isReaderTargetCurrent, isArticleTargetCurrent, mergeReadingHistory } from '@/lib/readerIntegrity.mjs';
 
 interface ArticleData {
@@ -72,7 +72,7 @@ export default function ReaderPage() {
   const [showTranslation, setShowTranslation] = useState(false);
   const [readerProject, setReaderProject] = useState<NovelProject | null>(null);
   const chapterCacheRef = useRef<Map<string, ArticleData>>(new Map());
-  const prefetchingRef = useRef<Set<string>>(new Set());
+  const prefetchingRef = useRef(new Map<string, Promise<void>>());
   const activeChapterUrlRef = useRef<string>('');
   const readerRequestRef = useRef(0);
   const activeProjectIdRef = useRef<string | null>(null);
@@ -303,8 +303,13 @@ export default function ReaderPage() {
     setTranslationBusy(false); setEditorBusy(false);
     setLoading(true); setError(''); setUrl(targetUrl); setAutoScroll(false);
     const cacheKey = `${activeProjectId ?? 'standalone'}:${targetUrl}`;
-    if (forceRender) chapterCacheRef.current.delete(cacheKey);
     try {
+      const pending = prefetchingRef.current.get(cacheKey);
+      if (pending) {
+        await pending;
+        if (!isCurrentRequest()) return;
+      }
+      if (forceRender) chapterCacheRef.current.delete(cacheKey);
       if (!forceRender) {
         const inMemoryArticle = chapterCacheRef.current.get(cacheKey);
         if (inMemoryArticle && (!activeProjectId || readerProject?.id === activeProjectId)) {
@@ -321,8 +326,8 @@ export default function ReaderPage() {
             setCurrentChapterId(cachedChapterId);
           }
           if (!activeProjectId) setReaderProject(null);
-          if (activeProjectId && memoryChapter && !memoryChapter.id.startsWith('catalog:')) {
-            void getStore().updateProject(activeProjectId, { lastReadChapterId: cachedChapterId ?? memoryChapter.id })
+          if (activeProjectId && cachedChapterId) {
+            void getStore().updateProject(activeProjectId, { lastReadChapterId: cachedChapterId })
               .catch((progressError) => console.warn('Could not update last-read progress:', progressError));
           }
           if (!(activeProjectId && !cachedChapterId)) {
@@ -405,13 +410,9 @@ export default function ReaderPage() {
                   return updated;
                 });
                 if (index === projectSnapshot.chapters.length - 1) {
-                  void fetch('/api/parse', {
-                    method: 'POST',
-                    headers: { 'Content-Type': 'application/json' },
-                    body: JSON.stringify({ url: targetUrl }),
-                  }).then(async (response) => response.ok ? response.json() : null).then((fresh) => {
+                  void fetchChapterContent(targetUrl, activeProjectId, 'prefetch', false, isCurrentRequest).then((fresh) => {
                     if (!fresh?.nextUrl || !isCurrentRequest()) return;
-                    const refreshed = { ...cachedArticle, nextUrl: fresh.nextUrl };
+                    const refreshed = { ...(chapterCacheRef.current.get(cacheKey) ?? cachedArticle), nextUrl: fresh.nextUrl };
                     chapterCacheRef.current.set(cacheKey, refreshed);
                     setArticle((current) => current?.sourceUrl === targetUrl ? { ...current, nextUrl: fresh.nextUrl } : current);
                   }).catch((refreshError) => console.info('Final chapter navigation refresh skipped:', refreshError));
@@ -462,11 +463,9 @@ export default function ReaderPage() {
           void getStore().updateProject(activeProjectId, { lastReadChapterId: chapter.id }).catch((progressError) => console.warn('Could not update last-read progress:', progressError));
           if (index === project.chapters.length - 1) {
             // Recheck a cached final chapter in the background for newly published next chapters.
-            void fetch('/api/parse', { method: 'POST', headers: { 'Content-Type': 'application/json' }, body: JSON.stringify({ url: targetUrl }) })
-              .then(async (response) => response.ok ? response.json() : null)
-              .then((fresh) => {
-                if (!fresh?.nextUrl) return;
-                const refreshed = { ...cachedArticle, nextUrl: fresh.nextUrl };
+            void fetchChapterContent(targetUrl, activeProjectId, 'prefetch', false, isCurrentRequest).then((fresh) => {
+                if (!fresh?.nextUrl || !isCurrentRequest()) return;
+                const refreshed = { ...(chapterCacheRef.current.get(cacheKey) ?? cachedArticle), nextUrl: fresh.nextUrl };
                 chapterCacheRef.current.set(cacheKey, refreshed);
                 if (isCurrentRequest()) setArticle((current) => current?.chapterId === chapter.id ? refreshed : current);
               }).catch((refreshError) => console.info('Final chapter navigation refresh skipped:', refreshError));
@@ -474,89 +473,7 @@ export default function ReaderPage() {
           window.scrollTo({ top: 0, behavior: 'smooth' }); return;
         }
       }
-      const parseNativePage = async (nativePage: { url: string; html: string; captureMs?: number; htmlBytes?: number } | null) => {
-        if (!nativePage) return null;
-        const parseStartedAt = performance.now();
-        const fallbackRes = await fetch('/api/parse', {
-          method: 'POST',
-          headers: { 'Content-Type': 'application/json' },
-          body: JSON.stringify({ url: targetUrl, pageUrl: nativePage.url, html: nativePage.html }),
-        });
-        const fallbackData = await fallbackRes.json().catch(() => ({}));
-        if (!fallbackRes.ok) {
-          const fallbackError = new Error(fallbackData.error || 'อ่านเนื้อหาจากหน้าเว็บไม่สำเร็จ') as Error & { status?: number; code?: string };
-          fallbackError.status = fallbackRes.status;
-          fallbackError.code = fallbackData.code;
-          throw fallbackError;
-        }
-        if (activeProjectId) rememberNativeBrowser(activeProjectId);
-        console.info('[ReaderFetchTiming]', {
-          sourceUrl: targetUrl,
-          webviewCaptureMs: nativePage.captureMs ?? null,
-          htmlBytes: nativePage.htmlBytes ?? new TextEncoder().encode(nativePage.html).byteLength,
-          serverRoundTripMs: Math.round(performance.now() - parseStartedAt),
-          serverParseMs: fallbackData.timings?.totalParseMs ?? null,
-        });
-        return fallbackData;
-      };
-
-      // Once this project has passed CAPTCHA in the app WebView, prefer that same
-      // app-private cookie session for later chapters. Server fetches cannot read
-      // Android WebView cookies and would otherwise trigger a fresh challenge each time.
-      let data = null;
-      if (activeProjectId && prefersNativeBrowser(activeProjectId)) {
-        const visiblePage = await fetchWithNativeBrowser(targetUrl);
-        if (!visiblePage) throw new Error('ไม่สามารถเปิด WebView เพื่อดึงเนื้อหาใหม่ได้');
-        data = await parseNativePage(visiblePage);
-      }
-
-      // Before the app has a verified WebView session, try direct fetch first.
-      // Confirmed challenges use the visible WebView; transport errors may use its
-      // hidden instance, which shares the same Android CookieManager.
-      if (!data) {
-        try {
-          const res = await fetch('/api/parse', {
-            method: 'POST',
-            headers: { 'Content-Type': 'application/json' },
-            body: JSON.stringify({ url: targetUrl, forceRender }),
-          });
-          const contentType = res.headers.get('content-type');
-          if (!contentType || !contentType.includes('application/json')) {
-            const rawText = await res.text().catch(() => '');
-            throw new Error(`Server ตอบกลับผิดพลาด (${res.status}): ${rawText.slice(0, 100)}...`);
-          }
-          const payload = await res.json();
-          if (!res.ok) {
-            const apiError = new Error(payload.error || 'เกิดข้อผิดพลาด') as Error & { status?: number; code?: string };
-            apiError.status = res.status;
-            apiError.code = payload.code;
-            throw apiError;
-          }
-          data = payload;
-        } catch (serverError) {
-          const failure = serverError as Error & { status?: number; code?: string };
-          let nativePage = null;
-          if (failure.code === 'WEBVIEW_REQUIRED' || failure.status === 428) {
-            nativePage = await fetchWithNativeBrowser(targetUrl);
-          } else if (failure.code === 'DIRECT_FETCH_FAILED') {
-            nativePage = await fetchWithNativeBrowser(targetUrl);
-          } else {
-            throw serverError;
-          }
-          if (!nativePage) throw serverError;
-          try {
-            const nativeData = await parseNativePage(nativePage);
-            if (!nativeData) throw serverError;
-            data = nativeData;
-          } catch (nativeError) {
-            const nativeFailure = nativeError as Error & { status?: number; code?: string };
-            if (nativeFailure.code !== 'WEBVIEW_REQUIRED' && nativeFailure.status !== 428) throw nativeError;
-            const visiblePage = await fetchWithNativeBrowser(targetUrl);
-            if (!visiblePage) throw nativeError;
-            data = await parseNativePage(visiblePage);
-          }
-        }
-      }
+      const data = await fetchChapterContent(targetUrl, activeProjectId, 'read', forceRender, isCurrentRequest);
       if (!isCurrentRequest()) return;
       let articleData: ArticleData = {
         ...data,
@@ -705,7 +622,7 @@ export default function ReaderPage() {
     }
   };
 
-  // Quietly fetch one chapter ahead. This path never opens WebView or blocks the reader.
+  // Quietly fetch one chapter ahead. Never display an interactive WebView here.
   const prefetchNextChapter = async (
     targetUrl: string,
     activeProjectId: string | null,
@@ -714,194 +631,84 @@ export default function ReaderPage() {
   ) => {
     if (!targetUrl) return;
     const cacheKey = `${activeProjectId ?? 'standalone'}:${targetUrl}`;
-    if (chapterCacheRef.current.has(cacheKey) || prefetchingRef.current.has(cacheKey)) return;
-
-    let project = projectSnapshot;
-    if (activeProjectId && (!project || project.id !== activeProjectId)) {
-      try { project = await getStore().getProject(activeProjectId); } catch { return; }
-    }
-    let chapter = project?.chapters.find((item) => item.url === targetUrl) ?? null;
-    if (chapter && chapter.status !== 'pending') return;
-
-    prefetchingRef.current.add(cacheKey);
-    try {
-      let data: any = null;
-      const preferNative = Boolean(activeProjectId && prefersNativeBrowser(activeProjectId));
-
-      // Once this project has needed the app WebView, keep auto-prefetch on that
-      // same cookie session. Never fall back to server fetch from this path.
-      if (preferNative) {
-        try {
-          const nativePage = await prefetchWithNativeBrowser(targetUrl);
-          if (nativePage) {
-            const nativeRes = await fetch('/api/parse', {
-              method: 'POST',
-              headers: { 'Content-Type': 'application/json' },
-              body: JSON.stringify({
-                url: targetUrl,
-                pageUrl: nativePage.url,
-                html: nativePage.html,
-              }),
-            });
-            const contentType = nativeRes.headers.get('content-type');
-            const payload = contentType?.includes('application/json')
-              ? await nativeRes.json()
-              : null;
-            if (nativeRes.ok && payload?.content && payload?.textContent) {
-              data = payload;
-              if (activeProjectId) rememberNativeBrowser(activeProjectId);
-            } else if (payload?.code === 'WEBVIEW_REQUIRED' || nativeRes.status === 428) {
-              if (activeProjectId) rememberNativeBrowser(activeProjectId);
-            }
-          }
-        } catch (nativePrefetchError) {
-          console.info('Next chapter WebView prefetch skipped; interactive verification will be available when opened:', nativePrefetchError);
+    if (chapterCacheRef.current.has(cacheKey)) return;
+    return runOnce(prefetchingRef.current, cacheKey, async () => {
+      try {
+        let project = projectSnapshot;
+        if (activeProjectId && (!project || project.id !== activeProjectId)) {
+          project = await getStore().getProject(activeProjectId);
+          if (!project) return;
         }
-        if (!data) return;
-      } else {
-        let serverError: unknown = null;
-        try {
-          const res = await fetch('/api/parse', {
-            method: 'POST',
-            headers: { 'Content-Type': 'application/json' },
-            body: JSON.stringify({ url: targetUrl }),
+        let chapter = project?.chapters.find((item) => item.url === targetUrl) ?? null;
+        if (chapter && chapter.status !== 'pending') return;
+        const data = await fetchChapterContent(targetUrl, activeProjectId, 'prefetch');
+
+        if (activeProjectId && project && !chapter) {
+          const previousChapter = project.chapters.find((item) => item.url === previousUrl)
+            ?? (data.prevUrl ? project.chapters.find((item) => item.url === data.prevUrl) : undefined);
+          const previousArticle = chapterCacheRef.current.get(`${activeProjectId}:${previousUrl}`);
+          const precedingChapter = previousArticle?.prevUrl
+            ? project.chapters.find((item) => item.url === previousArticle.prevUrl)
+            : undefined;
+          const followingChapter = data.nextUrl
+            ? project.chapters.find((item) => item.url === data.nextUrl)
+            : undefined;
+          const nextOrder = previousChapter
+            ? previousChapter.order + 1
+            : precedingChapter
+              ? precedingChapter.order + 2
+              : followingChapter
+                ? followingChapter.order - 1
+                : Math.max(-1, ...project.chapters.map((item) => item.order)) + 1;
+          const ensured = await getStore().ensureChapter(activeProjectId, {
+            url: targetUrl,
+            title: data.title || 'ไม่มีชื่อบท',
+            order: nextOrder,
           });
-          const contentType = res.headers.get('content-type');
-          if (!contentType?.includes('application/json')) {
-            throw new Error(`Server fetch failed: HTTP ${res.status}`);
-          }
-          const payload = await res.json();
-          if (!res.ok) {
-            const apiError = new Error(payload.error || `Server fetch failed: ${res.status}`) as Error & { status?: number; code?: string };
-            apiError.status = res.status;
-            apiError.code = payload.code;
-            throw apiError;
-          }
-          const candidate = payload;
-          if (typeof candidate?.content !== 'string' || !candidate.content.trim()
-            || typeof candidate?.textContent !== 'string' || !candidate.textContent.trim()) {
-            throw new Error('Server returned an empty chapter');
-          }
-          data = candidate;
-        } catch (error) {
-          serverError = error;
+          if (!ensured) throw new Error('ไม่สามารถเพิ่มบทที่ดึงล่วงหน้าเข้าโปรเจกต์ได้');
+          chapter = ensured;
+          project = { ...project, chapters: [...project.chapters, ensured].sort((a, b) => a.order - b.order) };
         }
 
-        if (!data) {
-          const failure = serverError as Error & { status?: number; code?: string };
-          if (failure.code !== 'WEBVIEW_REQUIRED' && failure.code !== 'DIRECT_FETCH_FAILED'
-            && failure.status !== 428) {
-            if (serverError) console.info('Next chapter prefetch skipped:', serverError);
-            return;
-          }
-
-          // A confirmed CAPTCHA is enough to switch this project to the WebView
-          // strategy immediately, even if hidden capture cannot clear it.
-          if (failure.code === 'WEBVIEW_REQUIRED' || failure.status === 428) {
-            if (activeProjectId) rememberNativeBrowser(activeProjectId);
-          }
-
-          try {
-            const nativePage = await prefetchWithNativeBrowser(targetUrl);
-            if (!nativePage) {
-              if (serverError) console.info('Next chapter prefetch skipped:', serverError);
-              return;
-            }
-            const nativeRes = await fetch('/api/parse', {
-              method: 'POST',
-              headers: { 'Content-Type': 'application/json' },
-              body: JSON.stringify({
-                url: targetUrl,
-                pageUrl: nativePage.url,
-                html: nativePage.html,
-              }),
-            });
-            const contentType = nativeRes.headers.get('content-type');
-            const payload = contentType?.includes('application/json')
-              ? await nativeRes.json()
-              : null;
-            if (!nativeRes.ok || !payload?.content || !payload?.textContent) {
-              if (payload?.code === 'WEBVIEW_REQUIRED' || nativeRes.status === 428) {
-                if (activeProjectId) rememberNativeBrowser(activeProjectId);
-              }
-              return;
-            }
-            data = payload;
-            if (activeProjectId) rememberNativeBrowser(activeProjectId);
-          } catch (nativePrefetchError) {
-            console.info('Next chapter hidden WebView prefetch skipped:', nativePrefetchError);
-            return;
-          }
+        const chapterIndex = project?.chapters.findIndex((item) => item.url === targetUrl) ?? -1;
+        const prefetchedArticle: ArticleData = {
+          ...data,
+          sourceUrl: targetUrl,
+          projectId: activeProjectId,
+          chapterId: chapter && !chapter.id.startsWith('catalog:') ? chapter.id : undefined,
+          title: chapter?.title || data.title,
+          prevUrl: chapterIndex > 0 ? project!.chapters[chapterIndex - 1].url : data.prevUrl ?? null,
+          nextUrl: chapterIndex >= 0 && chapterIndex < (project?.chapters.length ?? 0) - 1
+            ? project!.chapters[chapterIndex + 1].url
+            : data.nextUrl ?? null,
+        };
+        let cacheableArticle = prefetchedArticle;
+        if (activeProjectId && project && chapter) {
+          const saved = await getStore().updateChapter(activeProjectId, chapter.id, {
+            url: chapter.url,
+            title: chapter.title || data.title,
+            order: chapter.order,
+            originalText: data.textContent,
+            readerContent: data.content,
+            status: 'fetched',
+            error: undefined,
+          });
+          if (!saved) throw new Error('บันทึกเนื้อหาบทที่ดึงล่วงหน้าไม่สำเร็จ');
+          cacheableArticle = { ...prefetchedArticle, chapterId: saved.id };
+          setReaderProject((current) => current?.id === activeProjectId ? {
+            ...current,
+            chapters: [
+              ...current.chapters.filter((item) => item.url !== targetUrl),
+              saved,
+            ].sort((a, b) => a.order - b.order),
+          } : current);
         }
+        // Cache only after persistence succeeds, and keep the real UUID beside content.
+        chapterCacheRef.current.set(cacheKey, cacheableArticle);
+      } catch (prefetchError) {
+        console.info('Next chapter prefetch skipped:', prefetchError);
       }
-
-      if (activeProjectId && project) {
-        const previousChapter = project.chapters.find((item) => item.url === previousUrl)
-          ?? (data.prevUrl ? project.chapters.find((item) => item.url === data.prevUrl) : undefined);
-        const previousArticle = chapterCacheRef.current.get(`${activeProjectId}:${previousUrl}`);
-        const precedingChapter = previousArticle?.prevUrl
-          ? project.chapters.find((item) => item.url === previousArticle.prevUrl)
-          : undefined;
-        const followingChapter = data.nextUrl
-          ? project.chapters.find((item) => item.url === data.nextUrl)
-          : undefined;
-        const nextOrder = previousChapter
-          ? previousChapter.order + 1
-          : precedingChapter
-            ? precedingChapter.order + 2
-            : followingChapter
-              ? followingChapter.order - 1
-              : Math.max(-1, ...project.chapters.map((item) => item.order)) + 1;
-        const ensured = await getStore().ensureChapter(activeProjectId, {
-          url: targetUrl,
-          title: chapter?.title || data.title || 'ไม่มีชื่อบท',
-          order: chapter?.order ?? nextOrder,
-        });
-        if (!ensured) throw new Error('ไม่สามารถเพิ่มบทที่ดึงล่วงหน้าเข้าโปรเจกต์ได้');
-        chapter = ensured;
-        project = await getStore().getProject(activeProjectId) ?? project;
-      }
-
-      const chapterIndex = project?.chapters.findIndex((item) => item.url === targetUrl) ?? -1;
-      const prefetchedArticle: ArticleData = {
-        ...data,
-        sourceUrl: targetUrl,
-        projectId: activeProjectId,
-        chapterId: chapter && !chapter.id.startsWith('catalog:') ? chapter.id : undefined,
-        title: chapter?.title || data.title,
-        prevUrl: chapterIndex > 0 ? project!.chapters[chapterIndex - 1].url : data.prevUrl ?? null,
-        nextUrl: chapterIndex >= 0 && chapterIndex < (project?.chapters.length ?? 0) - 1
-          ? project!.chapters[chapterIndex + 1].url
-          : data.nextUrl ?? null,
-      };
-      let cacheableArticle = prefetchedArticle;
-      if (activeProjectId && project && chapter) {
-        const saved = await getStore().updateChapter(activeProjectId, chapter.id, {
-          url: chapter.url,
-          title: chapter.title || data.title,
-          order: chapter.order,
-          originalText: data.textContent,
-          readerContent: data.content,
-          status: 'fetched',
-          error: undefined,
-        });
-        if (!saved) throw new Error('บันทึกเนื้อหาบทที่ดึงล่วงหน้าไม่สำเร็จ');
-        cacheableArticle = { ...prefetchedArticle, chapterId: saved.id };
-        setReaderProject((current) => current?.id === activeProjectId ? {
-          ...current,
-          chapters: [
-            ...current.chapters.filter((item) => item.url !== targetUrl),
-            saved,
-          ].sort((a, b) => a.order - b.order),
-        } : current);
-      }
-      // Cache only after persistence succeeds, and keep the real UUID beside content.
-      chapterCacheRef.current.set(cacheKey, cacheableArticle);
-    } catch (prefetchError) {
-      console.info('Next chapter prefetch skipped:', prefetchError);
-    } finally {
-      prefetchingRef.current.delete(cacheKey);
-    }
+    });
   };
 
   // Start fetching the next chapter as soon as the current chapter is available.

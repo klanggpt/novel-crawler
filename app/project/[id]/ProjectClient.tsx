@@ -15,7 +15,7 @@ import {
 import { loadCloudAiSettings, saveCloudAiSettings } from '@/lib/cloudPreferences';
 import DetectedGlossaryModal, { DetectedGlossaryItem } from '@/components/DetectedGlossaryModal';
 import NovelCover from '@/components/NovelCover';
-import { fetchWithNativeBrowser, prefersNativeBrowser, rememberNativeBrowser } from '@/lib/nativeBrowserFetch';
+import { fetchChapterContent } from '@/lib/chapterFetch';
 
 const sleep = (ms: number) => new Promise((r) => setTimeout(r, ms));
 
@@ -50,6 +50,8 @@ export default function ProjectClient({ id }: { id: string }) {
   const [busyIds, setBusyIds] = useState<Set<string>>(new Set());
   const [queue, setQueue] = useState({ running: false, done: 0, total: 0 });
   const abortRef = useRef(false);
+  const [queueError, setQueueError] = useState('');
+  useEffect(() => () => { abortRef.current = true; }, [id]);
 
   // เปลี่ยนชื่อโปรเจกต์
   const [renaming, setRenaming] = useState(false);
@@ -153,36 +155,8 @@ export default function ProjectClient({ id }: { id: string }) {
   const fetchChapter = async (chapter: NovelChapter, forceRender = false): Promise<boolean> => {
     setBusyIds((prev) => new Set(prev).add(chapter.id));
     try {
-      const parseNativePage = async () => {
-        const nativePage = await fetchWithNativeBrowser(chapter.url);
-        if (!nativePage) return null;
-        const fallbackRes = await fetch('/api/parse', {
-          method: 'POST',
-          headers: { 'Content-Type': 'application/json' },
-          body: JSON.stringify({
-            url: chapter.url,
-            pageUrl: nativePage.url,
-            html: nativePage.html,
-          }),
-        });
-        const fallbackData = await fallbackRes.json().catch(() => ({}));
-        if (!fallbackRes.ok) throw new Error(fallbackData.error || 'อ่านเนื้อหาจากหน้าเว็บไม่สำเร็จ');
-        rememberNativeBrowser(id);
-        return fallbackData;
-      };
-
-      // Fast path: always try the server fetch first. Only open WebView when the
-      // response indicates a challenge or the server cannot retrieve the chapter.
-      const res = await fetch('/api/parse', {
-        method: 'POST',
-        headers: { 'Content-Type': 'application/json' },
-        body: JSON.stringify({ url: chapter.url, forceRender, fastOnly: !forceRender && prefersNativeBrowser(id) }),
-      });
-      let data = await res.json().catch(() => ({}));
-      if (!res.ok) {
-        data = await parseNativePage();
-        if (!data) throw new Error(data?.error || 'ไม่สามารถดึงข้อมูลได้ และอุปกรณ์นี้ไม่รองรับ WebView สำรอง');
-      }
+      const data = await fetchChapterContent(chapter.url, id, 'queue', forceRender, () => !abortRef.current);
+      if (abortRef.current) return false;
 
       const updated = await getStore().updateChapter(id, chapter.id, {
         url: chapter.url,
@@ -193,30 +167,19 @@ export default function ProjectClient({ id }: { id: string }) {
         status: 'fetched',
         error: undefined,
       });
-      if (updated) applyChapter(updated);
-
-      // โหมดอัตโนมัติ: ตรวจชื่อ/ศัพท์เฉพาะทันทีหลังดึงบทสำเร็จ (dedupe ที่ระดับโปรเจกต์)
-      if (updated) {
-        const latest = await getStore().getProject(id);
-        if (latest?.glossaryMode === 'auto' && hasAiKey()) {
-          // Read the persisted chapter text from Storage for automatic glossary detection.
-          const storedChapter = await getStore().getChapterContent(id, updated.id);
-          const storedText = storedChapter?.originalText ?? updated.originalText;
-          if (storedText) await runDetect(chapter.title, storedText);
-        }
+      if (!updated) throw new Error('บันทึกบทไม่สำเร็จ');
+      applyChapter(updated);
+      // The queue has just loaded the project. Use the source we just saved,
+      // without downloading the project and chapter from Storage again.
+      if (project?.glossaryMode === 'auto' && hasAiKey()) {
+        await runDetect(chapter.title, data.textContent);
       }
       return true;
-    } catch (err: any) {
-      const updated = await getStore().updateChapter(id, chapter.id, {
-        url: chapter.url,
-        title: chapter.title,
-        order: chapter.order,
-        status: chapter.status === 'fetched' ? 'fetched' : 'pending',
-        error: err.message,
-      });
-      if (updated) applyChapter(updated);
-      // อัปเดต project ให้รีเฟรช (เพราะ updateChapter อ่าน state จาก storage ล่าสุด)
-      void refresh();
+    } catch (err) {
+      if (!abortRef.current) {
+        const message = err instanceof Error ? err.message : 'ดึงบทไม่สำเร็จ';
+        setQueueError(chapter.title + ' — ' + message);
+      }
       return false;
     } finally {
       setBusyIds((prev) => {
@@ -232,21 +195,25 @@ export default function ProjectClient({ id }: { id: string }) {
     const pending = project.chapters.filter((c) => c.status === 'pending');
     if (pending.length === 0) return;
     abortRef.current = false;
+    setQueueError('');
     setQueue({ running: true, done: 0, total: pending.length });
-    for (let i = 0; i < pending.length; i++) {
-      if (abortRef.current) break;
-      // ดึงจาก storage ล่าสุดเสมอ (กัน state เก่า)
-      const latest = await getStore().getProject(id);
-      const ch = latest?.chapters.find((c) => c.id === pending[i].id);
-      if (!ch || ch.status !== 'pending') {
+    try {
+      for (let i = 0; i < pending.length && !abortRef.current; i++) {
+        const latest = await getStore().getProject(id);
+        if (abortRef.current) break;
+        const ch = latest?.chapters.find((c) => c.id === pending[i].id);
+        if (ch?.status === 'pending') {
+          // Stop on failure or cancellation instead of reopening the same prompt for every chapter.
+          if (!await fetchChapter(ch)) break;
+          if (i < pending.length - 1 && !abortRef.current) await sleep(FETCH_DELAY_MS);
+        }
         setQueue((q) => ({ ...q, done: i + 1 }));
-        continue;
       }
-      await fetchChapter(ch);
-      setQueue((q) => ({ ...q, done: i + 1 }));
-      if (i < pending.length - 1 && !abortRef.current) await sleep(FETCH_DELAY_MS); // เว้นจังหวะกันเว็บโดน rate-limit
+    } catch (err) {
+      setQueueError(err instanceof Error ? err.message : 'โหลดคิวไม่สำเร็จ');
+    } finally {
+      setQueue((q) => ({ ...q, running: false }));
     }
-    setQueue((q) => ({ ...q, running: false }));
   };
 
   const handleDelete = async () => {
@@ -643,6 +610,7 @@ export default function ProjectClient({ id }: { id: string }) {
                 <div><p className="text-xl font-semibold">{translatedCount}</p><p className="text-[11px] text-muted">แปลแล้ว</p></div>
               </div>
               <div className="h-2 overflow-hidden rounded-full bg-surface"><div className="h-full bg-accent transition-all" style={{ width: `${progressPct}%` }} /></div>
+              {queueError && <p role="alert" className="text-sm text-red-500">{queueError}</p>}
               {queue.running ? (
                 <div className="flex flex-wrap items-center justify-between gap-2 text-xs text-muted">
                   <span><Loader2 className="mr-1 inline h-3.5 w-3.5 animate-spin" />กำลังดึง {queue.done} / {queue.total} ตอน</span>
