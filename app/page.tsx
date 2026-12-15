@@ -12,7 +12,7 @@ import { getSupabase, isSupabaseConfigured } from '@/lib/supabase';
 import { applySavedTheme, loadReaderSettings, saveReaderSettings } from '@/lib/readerPrefs';
 import { loadCloudReaderSettings, saveCloudReaderSettings, loadCloudReadingHistory } from '@/lib/cloudPreferences';
 import { selectLatestReadableChapter, isAccountRequestCurrent, resolveShelfHistoryRefresh, isShelfHistoryRequestCurrent } from '@/lib/readerIntegrity.mjs';
-import { fetchWithNativeBrowser, rememberNativeBrowser } from '@/lib/nativeBrowserFetch';
+import { fetchWithNativeBrowser } from '@/lib/nativeBrowserFetch';
 import { exportNovelMemoryBundle } from '@/lib/novelMemory';
 import NovelCover from '@/components/NovelCover';
 
@@ -380,7 +380,6 @@ export default function ProjectsHomePage() {
       // On Android, let the user inspect the live source page and explicitly confirm
       // before parsing or creating anything. Web/PWA keeps the server parser path.
       const nativePage = await fetchWithNativeBrowser(url, { expandToc: true });
-      const usedNativeBrowser = Boolean(nativePage);
       const res = await fetch('/api/toc', {
         method: 'POST',
         headers: { 'Content-Type': 'application/json' },
@@ -398,7 +397,7 @@ export default function ProjectsHomePage() {
           host: data.host,
           chapters: data.chapters,
         });
-        if (usedNativeBrowser) rememberNativeBrowser(project.id);
+        // Inspecting a directory on Android does not imply its chapters require WebView.
 
         // Cover lookup is deliberately fire-and-forget: project creation and navigation never wait for it.
         if (!project.coverUrl && project.sourceUrl) {

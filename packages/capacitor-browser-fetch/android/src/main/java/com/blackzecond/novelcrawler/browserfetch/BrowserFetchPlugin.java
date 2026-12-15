@@ -39,6 +39,17 @@ import java.util.Set;
 
 @CapacitorPlugin(name = "BrowserFetch")
 public class BrowserFetchPlugin extends Plugin {
+    // Check the live DOM again at capture time in case it changed since polling.
+    private static final String PAGE_CHECK =
+        "const b=document.body?document.body.innerText:'';"
+        + "const h=document.documentElement?document.documentElement.innerHTML:'';"
+        + "const t=document.title||'';const u=location.href;const hl=h.toLowerCase();"
+        + "const challenge=u.toLowerCase().includes('/cdn-cgi/challenge-platform/')"
+        + "||hl.includes('__cf_chl_')||hl.includes('cf-browser-verification')"
+        + "||!!document.querySelector('#challenge-form,#challenge-running,.cf-challenge,[data-cf-challenge]')"
+        + "||b.includes('正在验证浏览器')||b.includes('检查您是否为机器人')||b.includes('检查您不是机器人')"
+        + "||b.includes('ตรวจสอบว่าคุณไม่ใช่บอต')||b.includes('กำลังตรวจสอบว่าคุณไม่ใช่บอต');";
+
     @PluginMethod
     public void open(PluginCall call) {
         String targetUrl = call.getString("url");
@@ -100,6 +111,8 @@ public class BrowserFetchPlugin extends Plugin {
         final int[] stablePolls = { 0 };
         final String[] lastSignature = { "" };
         final Runnable[] pollTask = { null };
+        final int[] navigation = { 0 };
+        final int[] challengePolls = { 0 };
         final Runnable timeoutTask = () -> finishBackgroundPrefetch(
             call, webView, host, handler, pollTask[0], null, finished,
             null, "หมดเวลารอดึงบทถัดไป"
@@ -109,9 +122,10 @@ public class BrowserFetchPlugin extends Plugin {
             @Override
             public void run() {
                 if (finished[0]) return;
-                String probeScript = "(()=>{const b=document.body?document.body.innerText:'';const h=document.documentElement?document.documentElement.innerHTML:'';const t=document.title||'';const u=location.href;const hl=h.toLowerCase();const challenge=u.toLowerCase().includes('/cdn-cgi/challenge-platform/')||hl.includes('__cf_chl_')||hl.includes('cf-browser-verification')||!!document.querySelector('#challenge-form,#challenge-running,.cf-challenge,[data-cf-challenge]')||b.includes('正在验证浏览器')||b.includes('检查您是否为机器人')||b.includes('检查您不是机器人')||b.includes('ตรวจสอบว่าคุณไม่ใช่บอต')||b.includes('กำลังตรวจสอบว่าคุณไม่ใช่บอต');const sig=u+'|'+t+'|'+b.length+'|'+h.length+'|'+b.slice(-160);return JSON.stringify({ready:document.readyState==='complete',challenge:challenge,bodyLength:b.trim().length,htmlLength:h.length,signature:sig})})()";
+                final int pageId = navigation[0];
+                String probeScript = "(()=>{" + PAGE_CHECK + "const sig=u+'|'+t+'|'+b.length+'|'+h.length+'|'+b.slice(-160);return JSON.stringify({ready:document.readyState==='complete',challenge:challenge,bodyLength:b.trim().length,htmlLength:h.length,signature:sig})})()";
                 webView.evaluateJavascript(probeScript, value -> {
-                    if (finished[0]) return;
+                    if (finished[0] || pageId != navigation[0]) return;
                     try {
                         Object decoded = new JSONTokener(value).nextValue();
                         JSONObject probe = new JSONObject(String.valueOf(decoded));
@@ -119,9 +133,17 @@ public class BrowserFetchPlugin extends Plugin {
                             // A challenge that requires human interaction cannot be solved in the background.
                             stablePolls[0] = 0;
                             lastSignature[0] = "";
+                            // Allow transient checks to finish. Never hold up the reader
+                            // for the full page timeout when a person needs to intervene.
+                            if (++challengePolls[0] >= 4) {
+                                finishBackgroundPrefetch(call, webView, host, handler, pollTask[0], timeoutTask, finished,
+                                    null, "เว็บไซต์ยังต้องยืนยัน CAPTCHA");
+                                return;
+                            }
                             handler.postDelayed(this, 800);
                             return;
                         }
+                        challengePolls[0] = 0;
                         if (!probe.optBoolean("ready") || probe.optInt("bodyLength") < 180 || probe.optInt("htmlLength") < 1000) {
                             stablePolls[0] = 0;
                             lastSignature[0] = "";
@@ -135,13 +157,13 @@ public class BrowserFetchPlugin extends Plugin {
                             stablePolls[0] = 1;
                         }
                         if (stablePolls[0] < 2) {
-                            handler.postDelayed(this, 500);
+                            handler.postDelayed(this, 350);
                             return;
                         }
 
-                        String captureScript = "(()=>{const root=document.documentElement?document.documentElement.cloneNode(true):null;if(root)root.querySelectorAll('script,style,noscript').forEach(n=>n.remove());return JSON.stringify({url:location.href,title:document.title||'',html:root?('<!doctype html>'+root.outerHTML):'',bodyText:document.body?document.body.innerText:''})})()";
+                        String captureScript = "(()=>{" + PAGE_CHECK + "if(challenge)return JSON.stringify({challenge:true});const root=document.documentElement?document.documentElement.cloneNode(true):null;if(root)root.querySelectorAll('script,style,noscript').forEach(n=>n.remove());return JSON.stringify({url:location.href,title:document.title||'',html:root?('<!doctype html>'+root.outerHTML):'',bodyText:document.body?document.body.innerText:''})})()";
                         webView.evaluateJavascript(captureScript, captured -> {
-                            if (finished[0]) return;
+                            if (finished[0] || pageId != navigation[0]) return;
                             try {
                                 Object capturedDecoded = new JSONTokener(captured).nextValue();
                                 JSONObject resultPage = new JSONObject(String.valueOf(capturedDecoded));
@@ -149,23 +171,13 @@ public class BrowserFetchPlugin extends Plugin {
                                 String bodyText = resultPage.optString("bodyText", "");
                                 String title = resultPage.optString("title", "");
                                 String pageUrl = resultPage.optString("url", "");
-                                String lower = (title + " " + bodyText + " " + html).toLowerCase(Locale.ROOT);
-                                boolean challenge = lower.contains("just a moment")
-                                    || lower.contains("verify you are human")
-                                    || lower.contains("cf-challenge")
-                                    || lower.contains("cf-chl-")
-                                    || lower.contains("challenge-platform")
-                                    || bodyText.contains("正在验证浏览器")
-                                    || bodyText.contains("เว็บไซต์นี้ใช้บริการรักษาความปลอดภัย")
-                                    || bodyText.contains("ตรวจสอบว่าคุณไม่ใช่บอต")
-                                    || pageUrl.toLowerCase(Locale.ROOT).contains("/cdn-cgi/challenge-platform/");
+                                boolean challenge = resultPage.optBoolean("challenge", false);
                                 if (challenge || html.length() < 300 || bodyText.trim().length() < 80) {
                                     finishBackgroundPrefetch(call, webView, host, handler, pollTask[0], timeoutTask, finished,
                                         null, challenge ? "เว็บไซต์ยังต้องยืนยัน CAPTCHA" : "ไม่พบเนื้อหาบทที่สมบูรณ์");
                                     return;
                                 }
-                                CookieManager.getInstance().flush();
-                                                                JSObject result = new JSObject();
+                                JSObject result = new JSObject();
                                 result.put("url", pageUrl);
                                 result.put("title", title);
                                 result.put("html", html);
@@ -187,6 +199,8 @@ public class BrowserFetchPlugin extends Plugin {
             @Override
             public void onPageStarted(WebView view, String url, android.graphics.Bitmap favicon) {
                 super.onPageStarted(view, url, favicon);
+                navigation[0]++;
+                challengePolls[0] = 0;
                 stablePolls[0] = 0;
                 lastSignature[0] = "";
                 handler.removeCallbacks(pollTask[0]);
@@ -195,9 +209,17 @@ public class BrowserFetchPlugin extends Plugin {
             @Override
             public void onPageFinished(WebView view, String url) {
                 super.onPageFinished(view, url);
-                CookieManager.getInstance().flush();
+                if (finished[0]) return;
                 handler.removeCallbacks(pollTask[0]);
-                handler.postDelayed(pollTask[0], 400);
+                handler.postDelayed(pollTask[0], 250);
+            }
+
+            @Override
+            public void onReceivedHttpError(WebView view, WebResourceRequest request, android.webkit.WebResourceResponse response) {
+                if (request.isForMainFrame() && response.getStatusCode() == 429) {
+                    finishBackgroundPrefetch(call, webView, host, handler, pollTask[0], timeoutTask, finished,
+                        null, "RATE_LIMITED");
+                }
             }
 
             @Override
@@ -216,11 +238,11 @@ public class BrowserFetchPlugin extends Plugin {
             }
         });
 
-        handler.postDelayed(timeoutTask, 25000);
+        handler.postDelayed(timeoutTask, 12000);
         webView.loadUrl(targetUrl);
     }
 
-                        private void finishBackgroundPrefetch(
+    private void finishBackgroundPrefetch(
         PluginCall call,
         WebView webView,
         ViewGroup host,
@@ -242,7 +264,8 @@ public class BrowserFetchPlugin extends Plugin {
         webView.stopLoading();
         webView.destroy();
         call.setKeepAlive(false);
-        if (error != null) call.reject(error);
+        if ("RATE_LIMITED".equals(error)) call.reject("เว็บไซต์จำกัดการดึงข้อมูล กรุณารอสักครู่แล้วลองใหม่", error);
+        else if (error != null) call.reject(error);
         else call.resolve(result);
     }
 
@@ -295,8 +318,8 @@ public class BrowserFetchPlugin extends Plugin {
         actions.setPadding(12, 8, 12, 12);
 
         Button sendButton = new Button(getActivity());
-        sendButton.setText("ยืนยันสารบัญและส่งเข้าแอป");
-        sendButton.setEnabled(true);
+        sendButton.setText(expandToc ? "ยืนยันสารบัญและส่งเข้าแอป" : "ยืนยันและส่งเนื้อหาบท");
+        sendButton.setEnabled(false);
         actions.addView(sendButton, new LinearLayout.LayoutParams(0, LinearLayout.LayoutParams.WRAP_CONTENT, 1));
 
         Button closeButton = new Button(getActivity());
@@ -320,7 +343,12 @@ public class BrowserFetchPlugin extends Plugin {
             window.setBackgroundDrawableResource(android.R.color.white);
         }
 
-        sendButton.setOnClickListener(v -> extractPage(call, webView, dialog, status, finished, captureInProgress, handler, pollTask[0], expandToc, capturedTocPages, visitedTocPages));
+        sendButton.setOnClickListener(v -> {
+            sendButton.setEnabled(false);
+            handler.removeCallbacks(pollTask[0]);
+            extractPage(call, webView, dialog, status, finished, captureInProgress, handler, pollTask[0],
+                expandToc, capturedTocPages, visitedTocPages, navigationId, navigationId[0]);
+        });
         closeButton.setOnClickListener(v -> {
             if (!finished[0]) {
                 finished[0] = true;
@@ -335,28 +363,32 @@ public class BrowserFetchPlugin extends Plugin {
             public void run() {
                 if (finished[0] || captureInProgress[0] || !dialog.isShowing()) return;
                 final int currentNavigation = navigationId[0];
-                String probeScript = "(()=>{const expandToc="+expandToc+";let moreLoading=false;if(expandToc){const nodes=[...document.querySelectorAll('button,a,[role=button],.more,.show-all,.all-chapters')];for(const el of nodes){const txt=(el.innerText||el.textContent||'').replace(/\\s+/g,'').trim();if(!txt||el.dataset.ncExpandedOnce==='1')continue;if(/全部章节|查看全部章节|展开全部|显示全部|全部展开|展开目录|查看目录/.test(txt)){el.dataset.ncExpandedOnce='1';el.click();break;}}for(const el of nodes){const txt=(el.innerText||el.textContent||'').replace(/\\s+/g,'').trim();if(!/加载更多|显示更多|展开更多|更多章节/.test(txt))continue;const rect=el.getBoundingClientRect();if(rect.width>0&&rect.height>0&&getComputedStyle(el).display!=='none'){const count=Number(el.dataset.ncLoadMoreCount||'0');if(count<30){moreLoading=true;el.dataset.ncLoadMoreCount=String(count+1);el.click();}break;}}}const b=document.body?document.body.innerText:'';const h=document.documentElement?document.documentElement.innerHTML:'';const t=document.title||'';const u=location.href;const hl=h.toLowerCase();const challenge=u.toLowerCase().includes('/cdn-cgi/challenge-platform/')||hl.includes('__cf_chl_')||hl.includes('cf-browser-verification')||!!document.querySelector('#challenge-form,#challenge-running,.cf-challenge,[data-cf-challenge]')||b.includes('正在验证浏览器')||b.includes('检查您是否为机器人')||b.includes('检查您不是机器人')||b.includes('ตรวจสอบว่าคุณไม่ใช่บอต')||b.includes('กำลังตรวจสอบว่าคุณไม่ใช่บอต');const sig=u+'|'+t+'|'+b.length+'|'+h.length+'|'+b.slice(-180);return JSON.stringify({ready:document.readyState==='complete',challenge:challenge,bodyLength:b.trim().length,htmlLength:h.length,signature:sig,moreLoading:moreLoading})})()";
+                String probeScript = "(()=>{const expandToc="+expandToc+";let moreLoading=false;if(expandToc){const nodes=[...document.querySelectorAll('button,a,[role=button],.more,.show-all,.all-chapters')];for(const el of nodes){const txt=(el.innerText||el.textContent||'').replace(/\\s+/g,'').trim();if(!txt||el.dataset.ncExpandedOnce==='1')continue;if(/全部章节|查看全部章节|展开全部|显示全部|全部展开|展开目录|查看目录/.test(txt)){el.dataset.ncExpandedOnce='1';el.click();break;}}for(const el of nodes){const txt=(el.innerText||el.textContent||'').replace(/\\s+/g,'').trim();if(!/加载更多|显示更多|展开更多|更多章节/.test(txt))continue;const rect=el.getBoundingClientRect();if(rect.width>0&&rect.height>0&&getComputedStyle(el).display!=='none'){const count=Number(el.dataset.ncLoadMoreCount||'0');if(count<30){moreLoading=true;el.dataset.ncLoadMoreCount=String(count+1);el.click();}break;}}}" + PAGE_CHECK + "const sig=u+'|'+t+'|'+b.length+'|'+h.length+'|'+b.slice(-180);return JSON.stringify({ready:document.readyState==='complete',challenge:challenge,bodyLength:b.trim().length,htmlLength:h.length,signature:sig,moreLoading:moreLoading})})()";
                 webView.evaluateJavascript(probeScript, value -> {
                     if (finished[0] || captureInProgress[0] || currentNavigation != navigationId[0]) return;
                     try {
                         Object decoded = new JSONTokener(value).nextValue();
                         JSONObject probe = new JSONObject(String.valueOf(decoded));
                         if (probe.optBoolean("challenge", true)) {
+                            sendButton.setEnabled(false);
                             challengeSeen[0] = true;
                             challengeClearedAt[0] = 0L;
                             stablePolls[0] = 0;
                             lastSignature[0] = "";
-                            status.setText("พบหรือกำลังตรวจสอบ CAPTCHA — กรุณายืนยันให้ผ่าน ระบบจะรอเนื้อหาโหลดก่อนดึงให้อัตโนมัติ");
-                        } else if (probe.optBoolean("moreLoading") || !probe.optBoolean("ready") || probe.optInt("bodyLength") < 180 || probe.optInt("htmlLength") < 1000) {
+                            status.setText("พบหรือกำลังตรวจสอบ CAPTCHA — กรุณายืนยันในหน้านี้ แล้วกดส่งเมื่อเนื้อหาพร้อม");
+                        } else if (!probe.optBoolean("ready") || probe.optInt("bodyLength") == 0) {
+                            sendButton.setEnabled(false);
+                            challengeClearedAt[0] = 0L;
                             stablePolls[0] = 0;
                             lastSignature[0] = "";
                             status.setText(expandToc ? "กำลังขยายรายการตอนทั้งหมดและรอให้โหลดครบ…" : "ผ่านหน้าตรวจสอบแล้ว — กำลังรอเนื้อหาบทโหลดให้ครบ…");
                         } else {
                             if (challengeSeen[0]) {
-                                if (challengeClearedAt[0] == 0L) challengeClearedAt[0] = System.currentTimeMillis();
-                                if (System.currentTimeMillis() - challengeClearedAt[0] < 2000L) {
+                                if (challengeClearedAt[0] == 0L) challengeClearedAt[0] = android.os.SystemClock.elapsedRealtime();
+                                if (android.os.SystemClock.elapsedRealtime() - challengeClearedAt[0] < 2000L) {
                                     stablePolls[0] = 0;
                                     lastSignature[0] = "";
+                                    sendButton.setEnabled(false);
                                     status.setText("ผ่าน CAPTCHA แล้ว — กำลังรอเนื้อหาโหลดเพิ่มอีก 2 วินาที…");
                                     handler.postDelayed(this, 350);
                                     return;
@@ -369,20 +401,21 @@ public class BrowserFetchPlugin extends Plugin {
                                 lastSignature[0] = signature;
                                 stablePolls[0] = 1;
                             }
+                            sendButton.setEnabled(true);
                             if (stablePolls[0] >= 3) {
-                                sendButton.setEnabled(true);
                                 status.setText(expandToc
                                     ? "หน้าเว็บพร้อมแล้ว — ตรวจสอบสารบัญ เลื่อนหน้าเว็บหรือกดขยายรายการตอนให้ครบ จากนั้นกดยืนยันสารบัญ"
                                     : "หน้าเว็บพร้อมแล้ว — ตรวจสอบเนื้อหา จากนั้นกดยืนยันเพื่อส่งเข้าแอป");
                             } else {
-                                sendButton.setEnabled(true);
                                 status.setText(expandToc ? "กำลังโหลดรายการสารบัญ — กดส่งได้ทันทีเมื่อพร้อม" : "หน้าเว็บกำลังโหลด — กดส่งได้ทันทีเมื่อพร้อม");
                             }
                         }
                     } catch (Exception ignored) {
+                        sendButton.setEnabled(false);
                         stablePolls[0] = 0;
                     }
-                    handler.postDelayed(this, expandToc ? 1200 : 350);
+                    boolean slowPoll = stablePolls[0] >= 3 || (challengeSeen[0] && challengeClearedAt[0] == 0L);
+                    handler.postDelayed(this, expandToc ? 1200 : (slowPoll ? 900 : 350));
                 });
             }
         };
@@ -392,21 +425,34 @@ public class BrowserFetchPlugin extends Plugin {
             public void onPageStarted(WebView view, String url, android.graphics.Bitmap favicon) {
                 super.onPageStarted(view, url, favicon);
                 navigationId[0]++;
+                challengeClearedAt[0] = 0L;
+                captureInProgress[0] = false;
                 stablePolls[0] = 0;
                 lastSignature[0] = "";
                 handler.removeCallbacks(pollTask[0]);
-                sendButton.setEnabled(true);
+                sendButton.setEnabled(false);
                 status.setText("กำลังโหลดหน้าเว็บและตรวจสอบ CAPTCHA…");
             }
 
             @Override
             public void onPageFinished(WebView view, String url) {
                 super.onPageFinished(view, url);
+                if (finished[0]) return;
                 CookieManager.getInstance().flush();
-                status.setText("หน้าเว็บเปิดแล้ว — ตรวจสอบหรือขยายสารบัญตามต้องการ แล้วกดส่งได้ทันที");
-                sendButton.setEnabled(true);
+                status.setText("หน้าเว็บเปิดแล้ว — กำลังตรวจสอบความพร้อม");
+                sendButton.setEnabled(false);
                 handler.removeCallbacks(pollTask[0]);
                 handler.postDelayed(pollTask[0], expandToc ? 1200 : 300);
+            }
+
+            @Override
+            public void onReceivedHttpError(WebView view, WebResourceRequest request, android.webkit.WebResourceResponse response) {
+                if (!finished[0] && request.isForMainFrame() && response.getStatusCode() == 429) {
+                    finished[0] = true;
+                    call.setKeepAlive(false);
+                    call.reject("เว็บไซต์จำกัดการดึงข้อมูล กรุณารอสักครู่แล้วลองใหม่", "RATE_LIMITED");
+                    dialog.dismiss();
+                }
             }
 
             @Override
@@ -450,16 +496,18 @@ public class BrowserFetchPlugin extends Plugin {
         Runnable pollRunnable,
         boolean expandToc,
         JSONArray capturedTocPages,
-        Set<String> visitedTocPages
+        Set<String> visitedTocPages,
+        int[] navigationId,
+        int captureNavigation
     ) {
         if (finished[0] || captureInProgress[0]) return;
         captureInProgress[0] = true;
         status.setText("กำลังส่งเนื้อหาจากหน้าเว็บเข้าแอป…");
         final long captureStartedAt = System.currentTimeMillis();
 
-                String script = "(()=>{const root=document.documentElement?document.documentElement.cloneNode(true):null;if(root)root.querySelectorAll('script,style,noscript').forEach(node=>node.remove());let nextUrl='';if("+expandToc+"){const norm=s=>(s||'').replace(/\\s+/g,'').trim().toLowerCase();const pagerSelectors='[class*=pagination],[id*=pagination],[class*=pager],[id*=pager],[class*=pages],[id*=pages],[class*=page-list],[id*=page-list]';const pagers=[...document.querySelectorAll(pagerSelectors)];for(const box of pagers){const current=box.querySelector('.active,.current,.on,[aria-current=page]');if(current){let sibling=current.nextElementSibling;while(sibling&&!sibling.querySelector('a')&&sibling.tagName!=='A')sibling=sibling.nextElementSibling;const a=sibling?(sibling.matches('a')?sibling:sibling.querySelector('a')):null;if(a&&a.href){nextUrl=a.href;break;}}}if(!nextUrl){const links=[...document.querySelectorAll('a[href]')];const a=links.find(el=>{const t=norm(el.innerText||el.textContent);const rel=norm(el.getAttribute('rel'));const inPager=!!el.closest(pagerSelectors);return rel==='next'||(inPager&&/^(下一页|下页|下一頁|後頁|后页|next|›|»|>)$/.test(t));});if(a)nextUrl=a.href;}if(nextUrl){try{const n=new URL(nextUrl,location.href);if(n.origin!==location.origin||n.href===location.href)nextUrl='';else nextUrl=n.href;}catch(e){nextUrl='';}}}return JSON.stringify({title:document.title||'',url:location.href,html:root?('<!doctype html>'+root.outerHTML):'',nextUrl:nextUrl})})()";
+        String script = "(()=>{" + PAGE_CHECK + "if(challenge||document.readyState!=='complete'||!b.trim())return null;const root=document.documentElement?document.documentElement.cloneNode(true):null;if(root)root.querySelectorAll('script,style,noscript').forEach(node=>node.remove());let nextUrl='';if("+expandToc+"){const norm=s=>(s||'').replace(/\\s+/g,'').trim().toLowerCase();const pagerSelectors='[class*=pagination],[id*=pagination],[class*=pager],[id*=pager],[class*=pages],[id*=pages],[class*=page-list],[id*=page-list]';const pagers=[...document.querySelectorAll(pagerSelectors)];for(const box of pagers){const current=box.querySelector('.active,.current,.on,[aria-current=page]');if(current){let sibling=current.nextElementSibling;while(sibling&&!sibling.querySelector('a')&&sibling.tagName!=='A')sibling=sibling.nextElementSibling;const a=sibling?(sibling.matches('a')?sibling:sibling.querySelector('a')):null;if(a&&a.href){nextUrl=a.href;break;}}}if(!nextUrl){const links=[...document.querySelectorAll('a[href]')];const a=links.find(el=>{const t=norm(el.innerText||el.textContent);const rel=norm(el.getAttribute('rel'));const inPager=!!el.closest(pagerSelectors);return rel==='next'||(inPager&&/^(下一页|下页|下一頁|後頁|后页|next|›|»|>)$/.test(t));});if(a)nextUrl=a.href;}if(nextUrl){try{const n=new URL(nextUrl,location.href);if(n.origin!==location.origin||n.href===location.href)nextUrl='';else nextUrl=n.href;}catch(e){nextUrl='';}}}return JSON.stringify({title:document.title||'',url:location.href,html:root?('<!doctype html>'+root.outerHTML):'',nextUrl:nextUrl})})()";
         webView.evaluateJavascript(script, value -> {
-            if (finished[0]) return;
+            if (finished[0] || captureNavigation != navigationId[0]) return;
             if (value == null || "null".equals(value)) {
                 captureInProgress[0] = false;
                 status.setText("ยังอ่านหน้าเว็บไม่ได้ กำลังลองตรวจสอบอีกครั้ง…");

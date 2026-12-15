@@ -1,7 +1,7 @@
 import { NextRequest, NextResponse } from 'next/server';
 import { parseHTML } from 'linkedom';
 import { Readability } from '@mozilla/readability';
-import { fetchArticleHtml, FetchChallengeError, FetchTransportError, isChallengePage } from '@/lib/fetchHtml';
+import { fetchArticleHtml, FetchChallengeError, FetchTransportError, FetchRateLimitError, isChallengePage } from '@/lib/fetchHtml';
 import { findNavigationUrls } from '@/lib/sites';
 
 function processNovelContent(rawHtml: string) {
@@ -114,6 +114,9 @@ export async function POST(req: NextRequest) {
         { code: 'WEBVIEW_REQUIRED', error: error.message },
         { status: 428 }
       );
+    }
+    if (error instanceof FetchRateLimitError) {
+      return NextResponse.json({ code: 'RATE_LIMITED', error: error.message }, { status: 429 });
     }
     if (error instanceof FetchTransportError) {
       return NextResponse.json(

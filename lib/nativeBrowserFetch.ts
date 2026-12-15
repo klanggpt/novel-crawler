@@ -12,7 +12,7 @@ export interface NativeBrowserPage {
   htmlBytes?: number;
 }
 
-const strategyKey = (projectId: string) => `novel-fetch-strategy-v1:${projectId}`;
+const strategyKey = (projectId: string) => `novel-fetch-strategy-v2:${projectId}`;
 
 function supportsNativeBrowser(): boolean {
   return Capacitor.isNativePlatform() && Capacitor.getPlatform() === 'android';
@@ -50,17 +50,17 @@ export async function fetchWithNativeBrowser(url: string, options: { expandToc?:
 }
 
 
-/**
- * Fetches a chapter through a hidden Android WebView using the same
- * app-private CookieManager session as the interactive browser.
- * Returns null on web/PWA; rejects when the page cannot be captured safely.
- */
 export async function debugNativeBrowserNetwork(url: string): Promise<boolean> {
   if (!supportsNativeBrowser()) return false;
   await BrowserFetch.debugNetwork({ url });
   return true;
 }
 
+/**
+ * Fetches a chapter through a hidden Android WebView using the same
+ * app-private CookieManager session as the interactive browser.
+ * Returns null on web/PWA; rejects when the page cannot be captured safely.
+ */
 export async function prefetchWithNativeBrowser(url: string): Promise<NativeBrowserPage | null> {
   if (!supportsNativeBrowser()) {
     return null;

@@ -8,6 +8,12 @@ export class FetchChallengeError extends Error {
   }
 }
 
+export class FetchRateLimitError extends Error {
+  constructor() {
+    super('เว็บไซต์จำกัดการดึงข้อมูล กรุณารอสักครู่แล้วลองใหม่');
+  }
+}
+
 export class FetchTransportError extends Error {
   constructor(message = 'ไม่สามารถเชื่อมต่อเว็บไซต์ต้นทางได้') {
     super(message);
@@ -42,9 +48,13 @@ export async function fetchArticleHtml(targetUrl: string, _forceRender = false):
           'Mozilla/5.0 (Windows NT 10.0; Win64; x64) AppleWebKit/537.36 (KHTML, like Gecko) Chrome/122.0.0.0 Safari/537.36',
         'Accept-Language': 'zh-CN,zh;q=0.9,th;q=0.8,en;q=0.7',
       },
-      signal: AbortSignal.timeout(3000),
+      signal: AbortSignal.timeout(6000),
       redirect: 'follow',
     });
+    if (response.status === 429) {
+      await response.body?.cancel().catch(() => {});
+      throw new FetchRateLimitError();
+    }
     const html = await response.text();
     if (isChallengeResponse(response, html)) throw new FetchChallengeError();
     console.info('[fetchArticleHtml]', {
@@ -58,7 +68,7 @@ export async function fetchArticleHtml(targetUrl: string, _forceRender = false):
     }
     return html;
   } catch (error) {
-    if (error instanceof FetchChallengeError || error instanceof FetchTransportError) throw error;
+    if (error instanceof FetchRateLimitError || error instanceof FetchChallengeError || error instanceof FetchTransportError) throw error;
     console.info('[fetchArticleHtml]', {
       host: hostname,
       totalMs: Date.now() - startedAt,

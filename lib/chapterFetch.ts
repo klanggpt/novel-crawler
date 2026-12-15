@@ -1,0 +1,128 @@
+import {
+  fetchWithNativeBrowser, prefetchWithNativeBrowser, prefersNativeBrowser, rememberNativeBrowser,
+  type NativeBrowserPage,
+} from './nativeBrowserFetch';
+
+type Mode = 'read' | 'prefetch' | 'queue';
+interface Chapter {
+  title: string;
+  content: string;
+  textContent: string;
+  prevUrl: string | null;
+  nextUrl: string | null;
+}
+
+class ParseError extends Error {
+  constructor(message: string, readonly status: number, readonly code?: string) {
+    super(message);
+  }
+}
+
+async function parse(url: string, forceRender: boolean, page?: NativeBrowserPage): Promise<Chapter> {
+  if (page && !page.html.trim()) throw new Error('WebView ส่งหน้าว่าง');
+  const started = performance.now();
+  // Only bound the API request. Human verification happens outside this timer.
+  const response = await fetch('/api/parse', {
+    method: 'POST',
+    headers: { 'Content-Type': 'application/json' },
+    body: JSON.stringify(page ? { url, pageUrl: page.url, html: page.html } : { url, forceRender }),
+    signal: AbortSignal.timeout(15000),
+  });
+  const data = await response.json().catch(() => null);
+  if (!response.ok) {
+    throw new ParseError(data?.error || 'ดึงบทไม่สำเร็จ (HTTP ' + response.status + ')', response.status, data?.code);
+  }
+  if (typeof data?.content !== 'string' || !data.content.trim() ||
+      typeof data.textContent !== 'string' || !data.textContent.trim()) {
+    throw new Error('ไม่พบเนื้อหาบทที่อ่านได้');
+  }
+  console.info('[ReaderFetchTiming]', {
+    source: page ? 'webview' : 'direct',
+    webviewCaptureMs: page?.captureMs, htmlBytes: data.timings?.htmlBytes,
+    serverRoundTripMs: Math.round(performance.now() - started),
+    serverParseMs: data.timings?.totalParseMs,
+  });
+  return data;
+}
+
+// A failed background attempt should go straight to manual verification on open.
+// Keep no HTML or cookies here. The WebView owns the actual session.
+const lastMiss = new Map<string, number>();
+const rateLimits = new Map<string, number>();
+
+function remember(map: Map<string, number>, key: string, duration: number) {
+  if (map.size >= 32) map.clear();
+  map.set(key, Date.now() + duration);
+}
+
+export async function fetchChapterContent(
+  url: string, projectId: string | null, mode: Mode, forceRender = false,
+  current: () => boolean = () => true,
+): Promise<Chapter> {
+  const origin = new URL(url).origin;
+  if ((rateLimits.get(origin) ?? 0) > Date.now()) {
+    throw new Error('เว็บไซต์จำกัดการดึงข้อมูล กรุณารอสักครู่แล้วลองใหม่');
+  }
+  let native = Boolean(projectId && prefersNativeBrowser(projectId));
+  let failure: unknown = new Error('ไม่สามารถเปิด WebView ได้');
+  if (!native) {
+    try {
+      return await parse(url, forceRender);
+    } catch (error) {
+      if (!(error instanceof ParseError)) throw error;
+      if (error.status === 429) {
+        remember(rateLimits, origin, 60_000);
+        throw error;
+      }
+      const challenge = error.status === 428 || error.code === 'WEBVIEW_REQUIRED';
+      if (!challenge && error.code !== 'DIRECT_FETCH_FAILED' && error.status !== 422) throw error;
+      if (challenge && projectId) {
+        rememberNativeBrowser(projectId);
+        native = prefersNativeBrowser(projectId);
+      }
+      failure = error;
+    }
+  }
+
+  // Reuse the Android session for reads and queued chapters. Background work never opens UI.
+  const key = JSON.stringify([projectId, url]);
+  const recentMiss = (lastMiss.get(key) ?? 0) > Date.now();
+  if (recentMiss && mode === 'prefetch') throw new Error('รอการเปิดบทเพื่อยืนยัน');
+  if (!forceRender && !recentMiss && (mode === 'prefetch' || native)) {
+    if (!current()) throw failure;
+    try {
+      const page = await prefetchWithNativeBrowser(url);
+      if (!page) throw failure;
+      const data = await parse(url, false, page);
+      lastMiss.delete(key);
+      if (projectId) rememberNativeBrowser(projectId);
+      return data;
+    } catch (error) {
+      if ((error as { code?: string })?.code === 'RATE_LIMITED') {
+        remember(rateLimits, origin, 60_000);
+        throw error;
+      }
+      if (error instanceof ParseError && ![422, 428].includes(error.status)) throw error;
+      remember(lastMiss, key, 30_000);
+      if (mode === 'prefetch') throw error;
+      failure = error;
+    }
+  }
+
+  if (!current()) throw failure;
+  const page = await fetchWithNativeBrowser(url);
+  if (!page) throw failure;
+  const data = await parse(url, false, page);
+  lastMiss.delete(key);
+  if (projectId) rememberNativeBrowser(projectId);
+  return data;
+}
+
+// Reserve a key before even the first storage read. Release on success or failure.
+export function runOnce<T>(jobs: Map<string, Promise<T>>, key: string, work: () => Promise<T>) {
+  const existing = jobs.get(key);
+  if (existing) return existing;
+  const job = Promise.resolve().then(work).finally(() => jobs.delete(key));
+  jobs.set(key, job);
+  return job;
+}
