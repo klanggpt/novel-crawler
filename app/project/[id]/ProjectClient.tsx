@@ -15,6 +15,9 @@ import {
 import { loadCloudAiSettings, saveCloudAiSettings } from '@/lib/cloudPreferences';
 import DetectedGlossaryModal, { DetectedGlossaryItem } from '@/components/DetectedGlossaryModal';
 import NovelCover from '@/components/NovelCover';
+import { shubaPage } from '@/lib/shuba';
+import { fetchWithNativeBrowser, rememberNativeBrowser } from '@/lib/nativeBrowserFetch';
+import { isCloudflareChallengeMarkup } from '@/lib/readerIntegrity.mjs';
 import { fetchChapterContent } from '@/lib/chapterFetch';
 
 const sleep = (ms: number) => new Promise((r) => setTimeout(r, ms));
@@ -40,6 +43,8 @@ export default function ProjectClient({ id }: { id: string }) {
   const [notFound, setNotFound] = useState(false);
   const [loadError, setLoadError] = useState('');
   const [sortDesc, setSortDesc] = useState(false);
+  const [addingChapter, setAddingChapter] = useState(false);
+  const [addNotice, setAddNotice] = useState('');
   const [filter, setFilter] = useState('');
   const [expandedId, setExpandedId] = useState<string | null>(null);
   const [chapterMenuId, setChapterMenuId] = useState<string | null>(null);
@@ -473,6 +478,44 @@ export default function ProjectClient({ id }: { id: string }) {
     );
   }
 
+  const shuba = shubaPage(project.sourceUrl);
+  const addShubaChapter = async () => {
+    if (!shuba || addingChapter || queue.running) return;
+    setAddingChapter(true);
+    setAddNotice('');
+    try {
+      const page = await fetchWithNativeBrowser(shuba.index);
+      if (page && isCloudflareChallengeMarkup({ html: page.html, url: page.url })) {
+        throw new Error('กรุณายืนยันบนเว็บก่อนส่งตอน');
+      }
+      const value = page ? page.url : window.prompt('วางลิงก์ตอนของเรื่องนี้จาก 69書吧');
+      if (!value) return;
+      const target = shubaPage(value);
+      if (!target?.chapter || target.book !== shuba.book) {
+        throw new Error('ให้แตะชื่อตอนในสารบัญของเรื่องนี้ แล้วกดส่งเมื่อเห็นเนื้อหา');
+      }
+      const latest = await getStore().getProject(id);
+      if (!latest) throw new Error('ไม่พบโปรเจกต์');
+      if (latest.chapters.some(ch => shubaPage(ch.url)?.chapter === target.chapter)) {
+        setAddNotice('ตอนนี้อยู่ในโปรเจกต์แล้ว');
+        return;
+      }
+      const chapter = await getStore().ensureChapter(id, {
+        url: target.url,
+        title: page?.title?.trim().slice(0, 180) || 'ตอน ' + target.chapter,
+        order: latest.chapters.reduce((max, ch) => Math.max(max, ch.order), -1) + 1,
+      });
+      if (!chapter) throw new Error('เพิ่มตอนไม่สำเร็จ');
+      if (page) rememberNativeBrowser(id);
+      setProject({ ...latest, chapters: [...latest.chapters, chapter] });
+      setFilter('');
+      setAddNotice('เพิ่มแล้ว · ' + chapter.title);
+    } catch (err) {
+      setAddNotice(err instanceof Error ? err.message : 'เพิ่มตอนไม่สำเร็จ');
+    } finally {
+      setAddingChapter(false);
+    }
+  };
   const total = project.chapters.length;
   const fetchedCount = project.chapters.filter((chapter) => chapter.status !== 'pending').length;
   const pendingCount = total - fetchedCount;
@@ -538,6 +581,17 @@ export default function ProjectClient({ id }: { id: string }) {
           </div>
         </section>
 
+        {shuba && (
+          <div className="space-y-1.5">
+            <button type="button" onClick={() => void addShubaChapter()} disabled={addingChapter || queue.running}
+              className="inline-flex min-h-11 items-center gap-2 rounded-xl border border-line bg-card px-3 text-sm disabled:opacity-50">
+              <Plus className="h-4 w-4" /> {addingChapter ? 'กำลังเพิ่มตอน…' : 'เพิ่มตอนจากสารบัญ 69書吧'}
+            </button>
+            <p className="text-xs leading-relaxed text-muted" role="status">
+              {addNotice || 'ในแอป ให้แตะชื่อตอนบนเว็บแล้วกดส่งเมื่อเห็นเนื้อหา ตอนใหม่จะต่อท้ายรายการ'}
+            </p>
+          </div>
+        )}
         <section aria-label="ค้นหาสารบัญ" className="flex flex-col gap-2 sm:flex-row">
           <label className="relative min-w-0 flex-1">
             <Search className="pointer-events-none absolute left-3 top-1/2 h-4 w-4 -translate-y-1/2 text-muted" />

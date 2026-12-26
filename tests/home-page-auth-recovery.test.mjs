@@ -113,7 +113,7 @@ async function mountHomePage(state, { localHistory = [] } = {}) {
     coverUrl: null,
     lastReadChapterId: null,
   };
-  const store = { listProjects: async () => {
+  const store = { createProject: state.createProject, listProjects: async () => {
     state.listProjectsCalls += 1;
     const nextError = state.listProjectsErrors?.shift();
     if (nextError) throw nextError;
@@ -140,7 +140,8 @@ async function mountHomePage(state, { localHistory = [] } = {}) {
       loadCloudReadingHistory: cloudModule.loadCloudReadingHistory,
     },
     '@/lib/readerIntegrity.mjs': integrity,
-    '@/lib/nativeBrowserFetch': { fetchWithNativeBrowser: async () => null, rememberNativeBrowser() {} },
+    '@/lib/shuba': compileTsModule('lib/shuba.ts', {}),
+    '@/lib/nativeBrowserFetch': { fetchWithNativeBrowser: state.browser ?? (async () => null), rememberNativeBrowser() {} },
     '@/lib/novelMemory': { exportNovelMemoryBundle: async () => ({}) },
     '@/components/NovelCover': () => null,
   };
@@ -394,6 +395,108 @@ test('late initial session response cannot replace the account activated by a ne
     assert.equal(app.dom.window.document.body.textContent.includes('นิยายบัญชี A'), false);
     assert.equal(state.listProjectsCalls, 1);
   } finally {
+    await app.unmount();
+  }
+});
+
+const chapterUrl = 'https://69shuba.tw/read/339477/1635260';
+const indexUrl = 'https://69shuba.tw/indexlist/339477/';
+const shuba = compileTsModule('lib/shuba.ts', {});
+const { shubaToc } = compileTsModule('lib/shubaToc.ts', { './shuba': shuba, './readerIntegrity.mjs': integrity });
+const { POST: analyze } = compileTsModule('app/api/toc/route.ts', {
+  '@/lib/shuba': shuba,
+  '@/lib/shubaToc': { shubaToc },
+  '@/lib/fetchHtml': compileTsModule('lib/fetchHtml.ts', { '@/lib/readerIntegrity.mjs': integrity }),
+  '@/lib/sites': compileTsModule('lib/sites.ts', { '@/lib/readerIntegrity.mjs': integrity }),
+});
+const analyzePage = (html, pageUrl = chapterUrl, url = chapterUrl) =>
+  analyze({ json: async () => ({ html, pageUrl, url }) });
+const onlyTitles = '<h1 id="nr_title">第15章 遠方</h1><ul class="last9">' +
+  '<li><span class="ch-item" role="link">第14章</span></li>' +
+  '<li><span class="ch-item" role="link">第15章</span></li></ul>' +
+  '<a href="javascript:;" id="pb_next">下一章</a>';
+
+test('69shuba distinguishes visible title-only rows from chapter URLs', async () => {
+  const data = await (await analyzePage(onlyTitles)).json();
+  assert.equal(data.type, 'shuba');
+  assert.equal(data.selection.index, indexUrl);
+  assert.equal(data.selection.unresolved, 2);
+  assert.deepEqual(data.selection.chapters, []);
+  assert.equal(data.selection.current.url, chapterUrl);
+  assert.equal(data.selection.current.title, '第15章 遠方');
+});
+
+test('69shuba imports explicit URLs in source order, including the current chapter only once', async () => {
+  const data = await (await analyzePage(`
+    <a href="/book/339477/">遠方</a>
+    <ul class="last9">
+      <li><span class="ch-item" data-href="/read/339477/9">第1章</span></li>
+      <li><span class="protected-chapter-link" data-cid-url="${chapterUrl}">第2章</span></li>
+      <li><a href="${chapterUrl}#top">第2章</a></li>
+      <li><a href="/read/333/444">錯誤</a></li>
+      <li><a href="https://69shuba.tw.invalid/read/339477/1">錯誤</a></li>
+      <li><a href="https://user@69shuba.tw/read/339477/1">錯誤</a></li>
+      <li><a href="/read/339477/55" rel="next">下一章</a></li>
+      <li><span role="link" data-url="/read/339477/6">第3章</span></li>
+      <li><a href="/read/339477/99">第4章</a></li>
+    </ul>
+    <select id="indexselect-top"><option>1</option><option>2</option></select>
+  `)).json();
+  assert.equal(data.selection.title, '遠方');
+  assert.deepEqual(data.selection.chapters.map(ch => ch.url.split('/').pop()), ['9', '1635260', '6', '99']);
+  assert.deepEqual(data.selection.chapters.map(ch => ch.order), [0, 1, 2, 3]);
+  assert.equal(data.selection.pageCount, 2);
+  assert.equal(data.selection.unresolved, 0);
+});
+
+test('69shuba rejects other books and never imports challenge HTML or invents a chapter on a directory', async () => {
+  assert.equal((await analyzePage(onlyTitles, 'https://69shuba.tw/read/123/4')).status, 422);
+  assert.equal((await analyzePage('<form id="challenge-form"></form>')).status, 428);
+  const data = await (await analyzePage(onlyTitles, indexUrl)).json();
+  assert.equal(data.selection.current, null);
+  const other = 'https://example.org/book/1';
+  const generic = await (await analyzePage('<a href="/book/2">Chapter 2</a>', other, other)).json();
+  assert.equal(generic.type, 'directory');
+  assert.equal(generic.count, 1);
+});
+
+test('APK can start from one confirmed chapter without saving title-only rows as broken links', async () => {
+  const created = [];
+  const app = await mountHomePage({
+    projects: [], getSessionCalls: 0, getUserCalls: 0, listProjectsCalls: 0, redirects: [],
+    sessionResults: [sessionA], userResults: [{ data: { user: { id: 'account-A' } }, error: null }],
+    preferenceRows: [preferences([])],
+    browser: async (url, options) => {
+      assert.equal(url, chapterUrl);
+      assert.equal(options.expandToc, false);
+      return { url, html: onlyTitles };
+    },
+    createProject: async (p) => { created.push(p); return { id: 'test-id' }; },
+  });
+  const previousFetch = globalThis.fetch;
+  try {
+    await app.flush();
+    globalThis.fetch = async (path, opts) => {
+      assert.equal(path, '/api/toc');
+      return analyze({ json: async () => JSON.parse(opts.body) });
+    };
+    const { document, Event, HTMLInputElement } = app.dom.window;
+    const input = document.querySelector('#novel-toc-url');
+    await act(async () => {
+      Object.getOwnPropertyDescriptor(HTMLInputElement.prototype, 'value').set.call(input, chapterUrl);
+      input.dispatchEvent(new Event('input', { bubbles: true }));
+    });
+    await act(async () => { input.form.dispatchEvent(new Event('submit', { bubbles: true, cancelable: true })); });
+    await app.flush();
+    assert.equal(created.length, 0);
+    const button = [...document.querySelectorAll('button')].find(b => b.textContent.includes('เริ่มโปรเจกต์จากตอนนี้'));
+    assert.ok(button, document.body.textContent.slice(-500));
+    await act(async () => button.click());
+    assert.equal(created.length, 1);
+    assert.equal(created[0].sourceUrl, indexUrl);
+    assert.deepEqual(created[0].chapters, [{ title: '第15章 遠方', url: chapterUrl, order: 0 }]);
+  } finally {
+    globalThis.fetch = previousFetch;
     await app.unmount();
   }
 });

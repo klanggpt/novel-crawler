@@ -12,7 +12,8 @@ import { getSupabase, isSupabaseConfigured } from '@/lib/supabase';
 import { applySavedTheme, loadReaderSettings, saveReaderSettings } from '@/lib/readerPrefs';
 import { loadCloudReaderSettings, saveCloudReaderSettings, loadCloudReadingHistory } from '@/lib/cloudPreferences';
 import { selectLatestReadableChapter, isAccountRequestCurrent, resolveShelfHistoryRefresh, isShelfHistoryRequestCurrent } from '@/lib/readerIntegrity.mjs';
-import { fetchWithNativeBrowser } from '@/lib/nativeBrowserFetch';
+import { shubaPage, type ShubaImport } from '@/lib/shuba';
+import { fetchWithNativeBrowser, rememberNativeBrowser } from '@/lib/nativeBrowserFetch';
 import { exportNovelMemoryBundle } from '@/lib/novelMemory';
 import NovelCover from '@/components/NovelCover';
 
@@ -92,6 +93,7 @@ export default function ProjectsHomePage() {
   const [url, setUrl] = useState('');
   const [creating, setCreating] = useState(false);
   const [error, setError] = useState('');
+  const [selection, setSelection] = useState<ShubaImport | null>(null);
   const [chapterNotice, setChapterNotice] = useState<string>('');
   const importInputRef = useRef<HTMLInputElement | null>(null);
   const createUrlInputRef = useRef<HTMLInputElement | null>(null);
@@ -370,16 +372,38 @@ export default function ProjectsHomePage() {
     else router.replace('/login');
   };
 
-  const handleCreate = async (e: React.FormEvent) => {
-    e.preventDefault();
+  const createShubaProject = async (single: boolean) => {
+    if (creating || !selection) return;
+    const chapters = single && selection.current ? [selection.current] : selection.chapters;
+    if (!chapters.length) return;
+    setCreating(true);
+    setError('');
+    try {
+      const project = await getStore().createProject({
+        sourceUrl: selection.index, title: selection.title.trim() || '69書吧',
+        host: '69shuba.tw', chapters,
+      });
+      if (single) rememberNativeBrowser(project.id);
+      router.push('/project/' + project.id);
+    } catch (err) {
+      setError(err instanceof Error ? err.message : 'สร้างโปรเจกต์ไม่สำเร็จ');
+    } finally {
+      setCreating(false);
+    }
+  };
+
+  const handleCreate = async (url: string) => {
     if (!url.trim() || creating) return;
     setCreating(true);
     setError('');
     setChapterNotice('');
+    setSelection(null);
     try {
       // On Android, let the user inspect the live source page and explicitly confirm
       // before parsing or creating anything. Web/PWA keeps the server parser path.
-      const nativePage = await fetchWithNativeBrowser(url, { expandToc: true });
+      // Never treat a next-chapter button on 69書吧 as TOC pagination.
+      const shuba = shubaPage(url);
+      const nativePage = await fetchWithNativeBrowser(url, { expandToc: !shuba });
       const res = await fetch('/api/toc', {
         method: 'POST',
         headers: { 'Content-Type': 'application/json' },
@@ -388,7 +412,17 @@ export default function ProjectsHomePage() {
           : { url }),
       });
       const data = await res.json().catch(() => ({}));
-      if (!res.ok) throw new Error(data.error || 'อ่านสารบัญจากหน้าเว็บไม่สำเร็จ');
+      if (!res.ok) {
+        if (shuba && !nativePage && ['DIRECT_FETCH_FAILED', 'WEBVIEW_REQUIRED'].includes(data.code)) {
+          throw new Error('เว็บต้นทางไม่อนุญาตให้เซิร์ฟเวอร์โหลดหน้านี้ ลองเปิดลิงก์ในแอป Android');
+        }
+        throw new Error(data.error || 'อ่านสารบัญจากหน้าเว็บไม่สำเร็จ');
+      }
+      if (data.type === 'shuba') {
+        setSelection(data.selection);
+        setChapterNotice(data.message);
+        return;
+      }
 
       if (data.type === 'directory' && Array.isArray(data.chapters) && data.chapters.length > 0) {
         const project = await getStore().createProject({
@@ -548,7 +582,7 @@ export default function ProjectsHomePage() {
             </div>
           </div>
 
-          <form onSubmit={handleCreate} className="flex flex-col sm:flex-row gap-2.5">
+          <form onSubmit={(e) => { e.preventDefault(); void handleCreate(url.trim()); }} className="flex flex-col sm:flex-row gap-2.5">
             <label htmlFor="novel-toc-url" className="sr-only">ลิงก์หน้าสารบัญนิยาย</label>
             <input
               id="novel-toc-url"
@@ -556,7 +590,8 @@ export default function ProjectsHomePage() {
               type="url"
               required
               value={url}
-              onChange={(e) => setUrl(e.target.value)}
+              disabled={creating}
+              onInput={(e) => { setUrl(e.currentTarget.value); setSelection(null); setChapterNotice(''); setError(''); }}
               placeholder="https://www.uukanshu.cc/b/xxxx/"
               className="flex-1 min-w-0 px-4 h-12 bg-bg/90 border border-line rounded-xl text-sm text-fg placeholder:text-muted shadow-inner shadow-black/[0.02] focus:outline-none focus:ring-2 focus:ring-accent/30 focus:border-accent transition-all"
             />
@@ -580,7 +615,8 @@ export default function ProjectsHomePage() {
               <button
                 key={site.host}
                 type="button"
-                onClick={() => setUrl(`https://${site.host}/`)}
+                disabled={creating}
+                onClick={() => { setUrl(`https://${site.host}/`); setSelection(null); setChapterNotice(''); setError(''); }}
                 className="inline-flex items-center gap-1 px-2.5 h-7 rounded-full border border-line bg-surface text-xs hover:bg-card hover:border-accent-line transition-colors cursor-pointer"
               >
                 <Globe className="w-3 h-3 text-muted" />
@@ -589,7 +625,56 @@ export default function ProjectsHomePage() {
             ))}
           </div>
 
-          {chapterNotice && (
+          {shubaPage(url) && !selection && !error && (
+            <p className="text-xs leading-relaxed text-muted">
+              สำหรับ 69書吧 กดส่งหน้าสารบัญเพื่อตรวจลิงก์ หรือแตะตอนที่ต้องการแล้วกดส่งเมื่อเห็นเนื้อหาเพื่อเริ่มจากตอนเดียว
+            </p>
+          )}
+          {selection && (
+            <section aria-label="ผลการอ่านสารบัญ" className="space-y-3 rounded-xl border border-line bg-surface p-4 text-sm">
+              <p role="status" className="leading-relaxed">{chapterNotice}</p>
+              {selection.pageCount > 1 && (
+                <p className="text-xs text-muted">สารบัญมี {selection.pageCount} หน้า ระบบอ่านเฉพาะหน้าที่คุณส่งมา</p>
+              )}
+              {(selection.current || selection.chapters.length > 0) && (
+                <label className="block space-y-1">
+                  <span className="text-xs text-muted">ชื่อโปรเจกต์</span>
+                  <input value={selection.title} disabled={creating}
+                    onChange={e => setSelection({ ...selection, title: e.target.value })}
+                    className="block w-full rounded-lg border border-line bg-card px-3 py-2" />
+                </label>
+              )}
+              {selection.chapters.length > 0 && (
+                <>
+                  <details>
+                    <summary className="cursor-pointer">ตรวจรายชื่อ {selection.chapters.length} ตอน</summary>
+                    <ol className="max-h-44 overflow-y-auto py-2 text-xs leading-relaxed">
+                      {selection.chapters.map(ch => <li key={ch.url}>{ch.title}</li>)}
+                    </ol>
+                  </details>
+                  <button type="button" disabled={creating} onClick={() => void createShubaProject(false)}
+                    className="min-h-11 w-full rounded-lg bg-accent px-3 font-semibold text-accent-fg">
+                    สร้างโปรเจกต์จาก {selection.chapters.length} ตอน
+                  </button>
+                </>
+              )}
+              {selection.current && (
+                <div className="space-y-2">
+                  <p className="break-words text-xs text-muted">ตอนที่เปิดอยู่ · {selection.current.title}</p>
+                  <button type="button" disabled={creating} onClick={() => void createShubaProject(true)}
+                    className="min-h-11 w-full rounded-lg border border-accent-line bg-accent-soft px-3 font-semibold text-accent-soft-fg">
+                    เริ่มโปรเจกต์จากตอนนี้ (1 ตอน)
+                  </button>
+                </div>
+              )}
+              <p className="text-xs leading-relaxed text-muted">เพิ่มตอนทีหลังได้ในหน้าโปรเจกต์ หากต้องการเลือกตอนเอง ให้แตะชื่อตอนบนเว็บแล้วกดส่งเมื่อเห็นเนื้อหา</p>
+              <button type="button" disabled={creating} className="min-h-10 text-accent-soft-fg underline"
+                onClick={() => { setUrl(selection.index); void handleCreate(selection.index); }}>
+                เปิดสารบัญของเรื่องนี้
+              </button>
+            </section>
+          )}
+          {chapterNotice && !selection && (
             <div className="flex items-start gap-2.5 p-3 rounded-xl bg-accent-soft border border-accent-line text-accent-soft-fg text-xs leading-relaxed">
               <AlertTriangle className="w-4 h-4 shrink-0 mt-0.5" />
               <div className="space-y-2 min-w-0">

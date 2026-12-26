@@ -1,4 +1,6 @@
 import { NextRequest, NextResponse } from 'next/server';
+import { shubaPage } from '@/lib/shuba';
+import { shubaToc } from '@/lib/shubaToc';
 import { parseHTML } from 'linkedom';
 import { fetchArticleHtml, FetchChallengeError, FetchTransportError, FetchRateLimitError, isChallengePage } from '@/lib/fetchHtml';
 import { extractChapterList, findNavigationUrls } from '@/lib/sites';
@@ -47,6 +49,23 @@ export async function POST(req: NextRequest) {
         },
         { status: 400 }
       );
+    }
+
+    const shuba = shubaPage(targetUrl);
+    if (shuba) {
+      // Analyze the page the reader confirmed, even if an old wrapper followed rel=next.
+      const current = shubaPage(pageUrl);
+      if (!current || current.book !== shuba.book) {
+        return NextResponse.json({ error: 'หน้าที่ส่งกลับมาไม่ตรงกับเรื่องที่เลือก' }, { status: 422 });
+      }
+      const selection = shubaToc(html, current);
+      return NextResponse.json({
+        type: 'shuba', selection,
+        message: selection.unresolved
+          ? 'พบชื่อตอน ' + selection.unresolved + ' รายการที่ไม่มีลิงก์ในหน้าที่ส่งมา แอปจะเก็บเฉพาะตอนที่มีลิงก์จริง'
+          : selection.chapters.length ? 'ตรวจสอบรายการก่อนสร้างโปรเจกต์'
+          : 'ยังไม่พบลิงก์ในสารบัญ เลือกตอนในหน้าเว็บแล้วกดส่งเมื่อเห็นเนื้อหา',
+      });
     }
 
     const pageSources = pages.length ? pages : [{ html, url: pageUrl }];
