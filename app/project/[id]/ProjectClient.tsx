@@ -15,12 +15,13 @@ import {
 import { loadCloudAiSettings, saveCloudAiSettings } from '@/lib/cloudPreferences';
 import DetectedGlossaryModal, { DetectedGlossaryItem } from '@/components/DetectedGlossaryModal';
 import NovelCover from '@/components/NovelCover';
+import { runShubaQueue } from '@/lib/shubaQueue';
 import { shubaPage } from '@/lib/shuba';
 import { fetchWithNativeBrowser, rememberNativeBrowser } from '@/lib/nativeBrowserFetch';
 import { isCloudflareChallengeMarkup } from '@/lib/readerIntegrity.mjs';
 import { fetchChapterContent } from '@/lib/chapterFetch';
 
-const sleep = (ms: number) => new Promise((r) => setTimeout(r, ms));
+const sleep = (ms: number) => new Promise<void>((r) => setTimeout(r, ms));
 
 // ค่าปริยายช่องว่างระหว่างดึงแต่ละบท (กันเว็บต้นทาง rate-limit)
 // ภายหลังจะยอมรับการตั้งค่าเฉพาะเว็บต้นทางแทนค่าคงที่นี้
@@ -43,6 +44,14 @@ export default function ProjectClient({ id }: { id: string }) {
   const [notFound, setNotFound] = useState(false);
   const [loadError, setLoadError] = useState('');
   const [sortDesc, setSortDesc] = useState(false);
+  const [autoLimit, setAutoLimit] = useState(10);
+  const [autoRunning, setAutoRunning] = useState(false);
+  const [autoNotice, setAutoNotice] = useState('');
+  const autoJob = useRef<AbortController | null>(null);
+  useEffect(() => () => {
+    autoJob.current?.abort();
+    autoJob.current = null;
+  }, [id]);
   const [addingChapter, setAddingChapter] = useState(false);
   const [addNotice, setAddNotice] = useState('');
   const [filter, setFilter] = useState('');
@@ -196,7 +205,7 @@ export default function ProjectClient({ id }: { id: string }) {
   };
 
   const fetchAllPending = async () => {
-    if (!project) return;
+    if (!project || autoJob.current) return;
     const pending = project.chapters.filter((c) => c.status === 'pending');
     if (pending.length === 0) return;
     abortRef.current = false;
@@ -479,6 +488,38 @@ export default function ProjectClient({ id }: { id: string }) {
   }
 
   const shuba = shubaPage(project.sourceUrl);
+  const startAutoFetch = async () => {
+    if (!shuba || autoJob.current || queue.running || addingChapter) return;
+    const job = new AbortController();
+    autoJob.current = job;
+    const current = () => autoJob.current === job && !job.signal.aborted;
+    setAutoRunning(true);
+    setAutoNotice('กำลังตรวจตอนท้ายของโปรเจกต์…');
+    let done = 0;
+    try {
+      rememberNativeBrowser(id);
+      const reason = await runShubaQueue(getStore(), id, autoLimit, current, (chapter, count) => {
+        done = count;
+        setProject(prev => prev?.id === id ? {
+          ...prev,
+          chapters: [...prev.chapters.filter(c => c.id !== chapter.id && c.url !== chapter.url), chapter]
+            .sort((a, b) => a.order - b.order),
+        } : prev);
+        setAutoNotice('เพิ่มแล้ว ' + count + (autoLimit ? ' / ' + autoLimit : '') + ' ตอน · ' + chapter.title);
+      }, () => sleep(1500));
+      if (current()) setAutoNotice((reason || 'เสร็จแล้ว') + ' · เพิ่ม ' + done + ' ตอน');
+    } catch (error) {
+      if (current()) setAutoNotice('หยุดหลังเพิ่ม ' + done + ' ตอน · ' +
+        (error instanceof Error ? error.message : 'ดึงตอนถัดไปไม่สำเร็จ'));
+    } finally {
+      if (autoJob.current === job) {
+        if (job.signal.aborted) setAutoNotice('หยุดแล้ว · เพิ่ม ' + done + ' ตอน');
+        autoJob.current = null;
+        setAutoRunning(false);
+      }
+    }
+  };
+
   const addShubaChapter = async () => {
     if (!shuba || addingChapter || queue.running) return;
     setAddingChapter(true);
@@ -581,9 +622,31 @@ export default function ProjectClient({ id }: { id: string }) {
           </div>
         </section>
 
+        {shuba && total > 0 && (
+          <section aria-label="Auto Fetch" className="space-y-2 rounded-xl border border-line bg-card p-4">
+            <h2 className="text-sm font-semibold">Auto Fetch · ดึงตอนถัดไปต่อเนื่อง</h2>
+            <p className="text-xs leading-relaxed text-muted">เริ่มต่อจากตอนท้ายของโปรเจกต์ เปิดหน้านี้ไว้ระหว่างดึง หากมี CAPTCHA ให้ยืนยันในหน้าต่างเว็บแล้วกดส่ง</p>
+            <div className="flex gap-2">
+              <select aria-label="จำนวนตอนใหม่" value={autoLimit} disabled={autoRunning}
+                onChange={e => setAutoLimit(Number(e.target.value))}
+                className="h-11 min-w-0 flex-1 rounded-lg border border-line bg-bg px-2 text-sm">
+                {[10, 50, 100, 0].map(n => <option key={n} value={n}>{n ? n + ' ตอน' : 'ถึงตอนล่าสุด'}</option>)}
+              </select>
+              {autoRunning ? (
+                <button type="button" className="h-11 rounded-lg border border-line px-4 text-sm"
+                  onClick={() => { autoJob.current?.abort(); setAutoNotice('กำลังหยุด…'); }}>หยุดดึง</button>
+              ) : (
+                <button type="button" disabled={queue.running || addingChapter || bulkDeleteMode}
+                  className="h-11 rounded-lg bg-accent px-4 text-sm font-medium text-accent-fg disabled:opacity-40"
+                  onClick={() => void startAutoFetch()}>เริ่ม Auto Fetch</button>
+              )}
+            </div>
+            <p role="status" className="break-words text-xs leading-relaxed text-muted">{autoNotice}</p>
+          </section>
+        )}
         {shuba && (
           <div className="space-y-1.5">
-            <button type="button" onClick={() => void addShubaChapter()} disabled={addingChapter || queue.running}
+            <button type="button" onClick={() => void addShubaChapter()} disabled={addingChapter || queue.running || autoRunning}
               className="inline-flex min-h-11 items-center gap-2 rounded-xl border border-line bg-card px-3 text-sm disabled:opacity-50">
               <Plus className="h-4 w-4" /> {addingChapter ? 'กำลังเพิ่มตอน…' : 'เพิ่มตอนจากสารบัญ 69書吧'}
             </button>
@@ -633,8 +696,8 @@ export default function ProjectClient({ id }: { id: string }) {
                 <div className="relative shrink-0">
                   <button type="button" onClick={() => setChapterMenuId(chapterMenuId === c.id ? null : c.id)} aria-label="เมนูบท" className="inline-flex h-9 w-9 items-center justify-center rounded-lg text-muted hover:bg-surface"><MoreVertical className="h-5 w-5"/></button>
                   {chapterMenuId === c.id && <div className="absolute right-0 top-10 z-30 w-44 rounded-xl border border-line bg-card p-1 shadow-xl">
-                    <button onClick={() => {setEditingChapterId(c.id);setChapterTitleDraft(c.title);setChapterMenuId(null);}} className="block w-full rounded-lg px-3 py-2 text-left text-sm hover:bg-surface">แก้ไขชื่อตอน</button>
-                    <button onClick={async()=>{if(!window.confirm('ลบตอนนี้พร้อมไฟล์เนื้อหาทั้งหมดถาวรหรือไม่?'))return;const updated=await getStore().deleteChapters(id,[c.id]);if(updated)setProject(updated);setChapterMenuId(null);}} className="block w-full rounded-lg px-3 py-2 text-left text-sm text-danger-fg hover:bg-surface">ลบตอน</button>
+                    <button disabled={autoRunning} onClick={() => {setEditingChapterId(c.id);setChapterTitleDraft(c.title);setChapterMenuId(null);}} className="block w-full rounded-lg px-3 py-2 text-left text-sm hover:bg-surface">แก้ไขชื่อตอน</button>
+                    <button disabled={autoRunning} onClick={async()=>{if(!window.confirm('ลบตอนนี้พร้อมไฟล์เนื้อหาทั้งหมดถาวรหรือไม่?'))return;const updated=await getStore().deleteChapters(id,[c.id]);if(updated)setProject(updated);setChapterMenuId(null);}} className="block w-full rounded-lg px-3 py-2 text-left text-sm text-danger-fg hover:bg-surface">ลบตอน</button>
                   </div>}
                 </div>
                 {editingChapterId === c.id && <div className="fixed inset-0 z-50 flex items-center justify-center bg-black/40 p-4">
@@ -671,7 +734,7 @@ export default function ProjectClient({ id }: { id: string }) {
                   <button onClick={() => { abortRef.current = true; }} className="min-h-9 rounded-lg border border-line px-3">หยุดคิว</button>
                 </div>
               ) : (
-                <button onClick={() => void fetchAllPending()} disabled={pendingCount === 0} className="inline-flex min-h-10 w-full items-center justify-center gap-2 rounded-lg bg-accent px-3 text-sm font-medium text-accent-fg disabled:opacity-40">
+                <button onClick={() => void fetchAllPending()} disabled={pendingCount === 0 || autoRunning} className="inline-flex min-h-10 w-full items-center justify-center gap-2 rounded-lg bg-accent px-3 text-sm font-medium text-accent-fg disabled:opacity-40">
                   <Download className="h-4 w-4" /> ดึงตอนที่เหลือ ({pendingCount})
                 </button>
               )}
@@ -690,7 +753,7 @@ export default function ProjectClient({ id }: { id: string }) {
             <section className="space-y-3 border-t border-line pt-4">
               <div className="flex flex-wrap items-center justify-between gap-2">
                 <div><p className="text-sm font-semibold">จัดการตอน</p><p className="text-xs text-muted">เลือกหลายตอนเพื่อลบ หรือยกเลิกได้ก่อนยืนยัน</p></div>
-                <button onClick={() => { setBulkDeleteMode((value) => !value); setSelectedChapterIds([]); }} className="inline-flex min-h-10 items-center rounded-lg border border-line px-3 text-xs font-medium">
+                <button disabled={autoRunning} onClick={() => { setBulkDeleteMode((value) => !value); setSelectedChapterIds([]); }} className="inline-flex min-h-10 items-center rounded-lg border border-line px-3 text-xs font-medium">
                   {bulkDeleteMode ? 'ยกเลิกเลือกหลายตอน' : 'เลือกหลายตอน'}
                 </button>
               </div>
@@ -711,7 +774,7 @@ export default function ProjectClient({ id }: { id: string }) {
               )}
             </section>
             <section className="border-t border-line pt-4">
-              <button onClick={handleDelete} className="inline-flex min-h-10 items-center gap-2 rounded-lg border border-danger-line px-3 text-sm text-danger-fg hover:bg-danger-bg">
+              <button disabled={autoRunning} onClick={handleDelete} className="inline-flex min-h-10 items-center gap-2 rounded-lg border border-danger-line px-3 text-sm text-danger-fg hover:bg-danger-bg">
                 <Trash2 className="h-4 w-4" /> ลบทั้งเรื่อง
               </button>
             </section>

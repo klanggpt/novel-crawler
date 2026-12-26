@@ -119,3 +119,119 @@ test('live WebView probes and captures reject a challenge appearing between poll
   }
   dom.window.close();
 });
+
+const shuba = load('lib/shuba.ts', {});
+const link = id => 'https://69shuba.tw/read/339477/' + id;
+
+function queueFixture({ seed = 'pending', stop = false, dest = {}, fail = false } = {}) {
+  const rows = [{ id: 'root', url: link(81), order: 0, status: seed, title: 'opening' }];
+  const calls = [], counts = [];
+  let active = true;
+  const page = url => ({ title: url, content: 'html', textContent: url, nextUrl: dest[url] ?? null, nextButton: true });
+  const { runShubaQueue } = load('lib/shubaQueue.ts', {
+    ...shuba,
+    fetchChapterContent: async url => { calls.push(url); return page(url); },
+    followShubaButton: async from => {
+      calls.push('click:' + from);
+      const url = [link(81), link(42), link(700)][rows.length];
+      if (stop) active = false;
+      return url ? { url, data: page(url) } : null;
+    },
+  });
+  const store = {
+    getProject: async () => ({ sourceUrl: 'https://69shuba.tw/indexlist/339477/', chapters: rows }),
+    ensureChapter: async (_, item) => {
+      const row = { ...item, status: 'pending', id: 'ch' + rows.length };
+      rows.push(row);
+      return row;
+    },
+    updateChapter: async (_, id, patch) => {
+      if (fail && id !== 'root') { fail = false; throw Error('disk full'); }
+      return Object.assign(rows.find(r => r.id === id), patch);
+    },
+  };
+  const run = limit => runShubaQueue(store, 'p', limit, () => active, (_, n) => counts.push(n), async () => {});
+  return { rows, counts, calls, run };
+}
+
+test('continuous import saves the seed and follows nonsequential JS destinations to the end', async () => {
+  const f = queueFixture();
+  assert.match(await f.run(0), /ล่าสุด/);
+  assert.deepEqual(f.rows.map(c => c.url), [81, 42, 700].map(link));
+  assert.deepEqual(f.rows.map(c => c.order), [0, 1, 2]);
+  assert.deepEqual(f.counts, [0, 1, 2]);
+  assert.ok(f.rows.every(c => c.status === 'fetched' && c.originalText === c.url));
+});
+test('count new chapters only, preserve translated seed and resume at the tail', async () => {
+  const f = queueFixture({ seed: 'translated', dest: { [link(81)]: link(42) } });
+  await f.run(1);
+  assert.deepEqual(f.calls, [link(81), link(42)]);
+  assert.equal(f.rows[0].status, 'translated');
+  await f.run(1);
+  assert.deepEqual(f.rows.map(c => c.url), [81, 42, 700].map(link));
+});
+test('stop during WebView navigation prevents an insert and failed writes resume safely', async () => {
+  const cancelled = queueFixture({ stop: true });
+  await cancelled.run(10);
+  assert.equal(cancelled.rows.length, 1);
+  const f = queueFixture({ fail: true });
+  await assert.rejects(f.run(50), /disk full/);
+  assert.equal(f.rows[1].status, 'pending');
+  await f.run(1);
+  assert.deepEqual(f.rows.map(c => c.url), [81, 42, 700].map(link));
+});
+test('do not follow unrelated URLs or loop through chapters with different query strings', async () => {
+  for (const url of [link(81) + '?a', 'https://69shuba.tw/read/2/42', 'https://other.org/read/339477/42']) {
+    const f = queueFixture({ dest: { [link(81)]: url } });
+    await assert.rejects(f.run(100), /หยุด/);
+    assert.deepEqual(f.calls, [link(81)]);
+  }
+  const f = queueFixture({ dest: { [link(81)]: link(42), [link(42)]: link(81) + '?a' } });
+  assert.match(await f.run(0), /วนซ้ำ/);
+  assert.equal(f.rows.length, 2);
+});
+test('Android invokes only an enabled #pb_next on a loaded non-challenge page', () => {
+  const java = readFileSync('packages/capacitor-browser-fetch/android/src/main/java/com/blackzecond/novelcrawler/browserfetch/BrowserFetchPlugin.java', 'utf8');
+  const check = java.split('String PAGE_CHECK =')[1].split('@PluginMethod')[0].trim().slice(0, -1);
+  const expression = java.split('String SHUBA_NEXT =')[1].split('private void startBackgroundPrefetch')[0].trim().slice(0, -1);
+  const script = vm.runInNewContext(expression, { PAGE_CHECK: vm.runInNewContext(check) });
+  const dom = new JSDOM('<body><button id="pb_next">下一章</button></body>', { url: link(81) });
+  const { document, location } = dom.window;
+  Object.defineProperty(document, 'readyState', { value: 'complete' });
+  document.body.innerText = 'text';
+  const btn = document.querySelector('button');
+  btn.getClientRects = () => [{}];
+  let clicks = 0;
+  btn.onclick = () => { clicks++; };
+  const run = () => vm.runInNewContext(script, { document, location });
+  assert.equal(run(), 'clicked');
+  document.body.id = 'challenge-running';
+  assert.equal(run(), 'blocked');
+  document.body.id = '';
+  btn.disabled = true;
+  assert.equal(run(), 'end');
+  btn.remove();
+  assert.equal(run(), 'end');
+  assert.equal(clicks, 1);
+  dom.window.close();
+});
+test('reader stays silent on CAPTCHA while an explicit queue allows one verification', async () => {
+  let prompts = 0, verified = false;
+  const { followShubaButton } = load('lib/chapterFetch.ts', {
+    ...shuba,
+    nextShubaPage: async () => {
+      if (!verified) throw Object.assign(Error('CAPTCHA'), { code: 'WEBVIEW_REQUIRED' });
+      return { url: link(42), html: 'next' };
+    },
+    fetchWithNativeBrowser: async () => {
+      prompts++;
+      verified = true;
+      return { url: link(81), html: 'seed' };
+    },
+  }, async () => Response.json(ok));
+  await assert.rejects(followShubaButton(link(81), 'prefetch', () => true), /CAPTCHA/);
+  assert.equal(prompts, 0);
+  const next = await followShubaButton(link(81), 'queue', () => true);
+  assert.equal(prompts, 1);
+  assert.equal(next.url, link(42));
+});

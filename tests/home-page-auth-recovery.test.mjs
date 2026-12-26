@@ -500,3 +500,22 @@ test('APK can start from one confirmed chapter without saving title-only rows as
     await app.unmount();
   }
 });
+
+test('parse differentiates JS navigation, explicit next links and a mismatched chapter', async () => {
+  const { POST } = compileTsModule('app/api/parse/route.ts', {
+    '@/lib/shuba': shuba,
+    '@/lib/fetchHtml': compileTsModule('lib/fetchHtml.ts', { '@/lib/readerIntegrity.mjs': integrity }),
+    '@/lib/sites': compileTsModule('lib/sites.ts', { '@/lib/readerIntegrity.mjs': integrity }),
+  });
+  const parse = (btn, pageUrl = chapterUrl) => POST({ json: async () => ({
+    url: chapterUrl, pageUrl, html: '<html><head><title>Test</title></head><body><article><h1 id="nr_title">第15章</h1><p>' +
+      'A sample paragraph. '.repeat(80) + '</p></article>' + btn + '</body></html>',
+  }) });
+  const js = await (await parse('<a href="javascript:;" id="pb_next">下一章</a>')).json();
+  assert.equal(js.nextButton, true);
+  assert.equal(js.nextUrl, null);
+  assert.equal(js.title, '第15章');
+  const direct = await (await parse('<button id="pb_next" data-href="/read/339477/8734">下一章</button>')).json();
+  assert.equal(direct.nextUrl, 'https://69shuba.tw/read/339477/8734');
+  assert.equal((await parse('', 'https://69shuba.tw/read/339477/7')).status, 422);
+});
