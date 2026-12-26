@@ -67,3 +67,15 @@ export async function prefetchWithNativeBrowser(url: string): Promise<NativeBrow
   }
   return BrowserFetch.prefetch({ url });
 }
+
+export async function nextShubaPage(url: string): Promise<NativeBrowserPage> {
+  if (!supportsNativeBrowser()) throw new Error('การใช้ปุ่มตอนถัดไปของ 69書吧 ต้องเปิดในแอป Android');
+  try {
+    return await BrowserFetch.nextShuba({ url });
+  } catch (error) {
+    if ((error as { code?: string })?.code === 'UNIMPLEMENTED') {
+      throw new Error('เว็บใช้ปุ่มตอนถัดไปที่ไม่มีลิงก์ กรุณาอัปเดต APK เพื่อใช้ Auto Fetch');
+    }
+    throw error;
+  }
+}

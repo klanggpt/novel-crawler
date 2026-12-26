@@ -20,7 +20,8 @@ import {
   loadCloudReadingHistory, saveCloudReadingHistory,
 } from '@/lib/cloudPreferences';
 import DetectedGlossaryModal, { DetectedGlossaryItem } from '@/components/DetectedGlossaryModal';
-import { fetchChapterContent, runOnce } from '@/lib/chapterFetch';
+import { shubaPage } from '@/lib/shuba';
+import { fetchChapterContent, runOnce, followShubaButton, type Chapter } from '@/lib/chapterFetch';
 import { escapeReaderText, restoreCachedReaderContent, extractCopyText, isReaderTargetCurrent, isArticleTargetCurrent, mergeReadingHistory } from '@/lib/readerIntegrity.mjs';
 
 interface ArticleData {
@@ -31,6 +32,7 @@ interface ArticleData {
   preProofreadText?: string;
   prevUrl: string | null;
   nextUrl: string | null;
+  nextButton?: boolean;
   /** Real Supabase chapter UUID once a catalog placeholder has been persisted. */
   chapterId?: string;
   sourceUrl?: string;
@@ -411,10 +413,10 @@ export default function ReaderPage() {
                 });
                 if (index === projectSnapshot.chapters.length - 1) {
                   void fetchChapterContent(targetUrl, activeProjectId, 'prefetch', false, isCurrentRequest).then((fresh) => {
-                    if (!fresh?.nextUrl || !isCurrentRequest()) return;
-                    const refreshed = { ...(chapterCacheRef.current.get(cacheKey) ?? cachedArticle), nextUrl: fresh.nextUrl };
+                    if ((!fresh?.nextUrl && !fresh?.nextButton) || !isCurrentRequest()) return;
+                    const refreshed = { ...(chapterCacheRef.current.get(cacheKey) ?? cachedArticle), nextUrl: fresh.nextUrl, nextButton: fresh.nextButton };
                     chapterCacheRef.current.set(cacheKey, refreshed);
-                    setArticle((current) => current?.sourceUrl === targetUrl ? { ...current, nextUrl: fresh.nextUrl } : current);
+                    setArticle((current) => current?.sourceUrl === targetUrl ? { ...current, nextUrl: fresh.nextUrl, nextButton: fresh.nextButton } : current);
                   }).catch((refreshError) => console.info('Final chapter navigation refresh skipped:', refreshError));
                 }
               }
@@ -464,8 +466,8 @@ export default function ReaderPage() {
           if (index === project.chapters.length - 1) {
             // Recheck a cached final chapter in the background for newly published next chapters.
             void fetchChapterContent(targetUrl, activeProjectId, 'prefetch', false, isCurrentRequest).then((fresh) => {
-                if (!fresh?.nextUrl || !isCurrentRequest()) return;
-                const refreshed = { ...(chapterCacheRef.current.get(cacheKey) ?? cachedArticle), nextUrl: fresh.nextUrl };
+                if ((!fresh?.nextUrl && !fresh?.nextButton) || !isCurrentRequest()) return;
+                const refreshed = { ...(chapterCacheRef.current.get(cacheKey) ?? cachedArticle), nextUrl: fresh.nextUrl, nextButton: fresh.nextButton };
                 chapterCacheRef.current.set(cacheKey, refreshed);
                 if (isCurrentRequest()) setArticle((current) => current?.chapterId === chapter.id ? refreshed : current);
               }).catch((refreshError) => console.info('Final chapter navigation refresh skipped:', refreshError));
@@ -628,6 +630,7 @@ export default function ReaderPage() {
     activeProjectId: string | null,
     projectSnapshot: NovelProject | null,
     previousUrl: string,
+    supplied?: Chapter,
   ) => {
     if (!targetUrl) return;
     const cacheKey = `${activeProjectId ?? 'standalone'}:${targetUrl}`;
@@ -641,7 +644,7 @@ export default function ReaderPage() {
         }
         let chapter = project?.chapters.find((item) => item.url === targetUrl) ?? null;
         if (chapter && chapter.status !== 'pending') return;
-        const data = await fetchChapterContent(targetUrl, activeProjectId, 'prefetch');
+        const data = supplied ?? await fetchChapterContent(targetUrl, activeProjectId, 'prefetch');
 
         if (activeProjectId && project && !chapter) {
           const previousChapter = project.chapters.find((item) => item.url === previousUrl)
@@ -710,6 +713,36 @@ export default function ReaderPage() {
       }
     });
   };
+
+  // Wait for the current chapter to be saved before appending another catalog entry.
+  // A background reader never opens a CAPTCHA window or chains beyond one chapter.
+  useEffect(() => {
+    if (loading || !projectId || !article?.nextButton || article.nextUrl || !article.sourceUrl
+      || !isArticleTargetCurrent(article, projectId, url) || readerProject?.id !== projectId) return;
+    const previous = article.sourceUrl;
+    const last = readerProject.chapters[readerProject.chapters.length - 1];
+    if (last?.url !== previous || last.status === 'pending' || !shubaPage(previous)?.chapter) return;
+    const request = readerRequestRef.current;
+    let live = true;
+    const current = () => live && request === readerRequestRef.current && activeChapterUrlRef.current === previous
+      && activeProjectIdRef.current === projectId;
+    const key = projectId + ':' + previous;
+    const job = runOnce(prefetchingRef.current, 'button:' + key, async () => {
+      if (!current()) return;
+      const next = await followShubaButton(previous, 'prefetch', current);
+      if (!next || !current() || next.data.textContent.trim() === article.textContent.trim()) return;
+      const chapter = shubaPage(next.url)?.chapter;
+      if (readerProject.chapters.some(c => shubaPage(c.url)?.chapter === chapter)) return;
+      const cached = chapterCacheRef.current.get(key) ?? article;
+      chapterCacheRef.current.set(key, { ...cached, nextUrl: next.url });
+      setArticle(value => value?.sourceUrl === previous && value.projectId === projectId
+        ? { ...value, nextUrl: next.url } : value);
+      await prefetchNextChapter(next.url, projectId, readerProject, previous, next.data);
+    });
+    void job.catch(error => console.info('Next button prefetch skipped:', error));
+    return () => { live = false; };
+  }, [loading, projectId, url, article?.sourceUrl, article?.nextUrl, article?.nextButton,
+    article?.projectId, readerProject?.id, readerProject?.chapters.length, readerProject?.chapters.at(-1)?.status]);
 
   // Start fetching the next chapter as soon as the current chapter is available.
   useEffect(() => {

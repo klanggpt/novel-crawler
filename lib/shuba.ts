@@ -27,3 +27,13 @@ export interface ShubaImport {
   unresolved: number;
   pageCount: number;
 }
+
+export function nextInBook(from: string, destination: string) {
+  const source = shubaPage(from);
+  const target = shubaPage(destination, from);
+  if (!source?.chapter || !target?.chapter || source.book !== target.book || target.chapter === source.chapter
+    || !target.url.startsWith('https://')) {
+    throw new Error('หยุดเพราะลิงก์ไม่ใช่ตอนใหม่ของเรื่องนี้');
+  }
+  return target;
+}

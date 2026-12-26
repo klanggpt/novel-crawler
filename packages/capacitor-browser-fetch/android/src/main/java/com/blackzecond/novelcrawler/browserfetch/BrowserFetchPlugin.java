@@ -75,10 +75,45 @@ public class BrowserFetchPlugin extends Plugin {
             return;
         }
         call.setKeepAlive(true);
-        getActivity().runOnUiThread(() -> startBackgroundPrefetch(call, targetUrl));
+        getActivity().runOnUiThread(() -> startBackgroundPrefetch(call, targetUrl, false));
     }
 
-    private void startBackgroundPrefetch(PluginCall call, String targetUrl) {
+    // Some chapter pages have a Next button with no address until the site navigates.
+    // Only invoke that control on the requested book, once per call.
+    @PluginMethod
+    public void nextShuba(PluginCall call) {
+        String url = call.getString("url");
+        if (shubaPath(url) == null) {
+            call.reject("ลิงก์ตอน 69書吧 ไม่ถูกต้อง");
+            return;
+        }
+        call.setKeepAlive(true);
+        getActivity().runOnUiThread(() -> startBackgroundPrefetch(call, url, true));
+    }
+
+    private static String shubaPath(String url) {
+        if (url == null) return null;
+        android.net.Uri uri = android.net.Uri.parse(url);
+        String host = uri.getHost();
+        String path = uri.getEncodedPath();
+        if (!"https".equals(uri.getScheme()) || uri.getUserInfo() != null || uri.getPort() != -1
+            || !("69shuba.tw".equals(host) || "www.69shuba.tw".equals(host))
+            || path == null || !path.matches("/read/[0-9]+/[0-9]+/?")) return null;
+        return path.replaceFirst("/$", "");
+    }
+
+    private static final String SHUBA_NEXT =
+        "(()=>{" + PAGE_CHECK
+        + "if(challenge||document.readyState!=='complete')return 'blocked';"
+        + "const btn=document.getElementById('pb_next');"
+        + "if(!btn||btn.matches('[disabled],[aria-disabled=true],.disabled')||!btn.getClientRects().length)return 'end';"
+        + "btn.click();return 'clicked'})()";
+
+    private void startBackgroundPrefetch(PluginCall call, String targetUrl, boolean advance) {
+        final String source = advance ? shubaPath(targetUrl) : null;
+        final String prefix = source == null ? "" : source.substring(0, source.lastIndexOf('/') + 1);
+        final boolean[] clicked = { false };
+        final String[] sourceText = { null };
         View content = getActivity().findViewById(android.R.id.content);
         if (!(content instanceof ViewGroup)) {
             call.setKeepAlive(false);
@@ -123,7 +158,7 @@ public class BrowserFetchPlugin extends Plugin {
             public void run() {
                 if (finished[0]) return;
                 final int pageId = navigation[0];
-                String probeScript = "(()=>{" + PAGE_CHECK + "const sig=u+'|'+t+'|'+b.length+'|'+h.length+'|'+b.slice(-160);return JSON.stringify({ready:document.readyState==='complete',challenge:challenge,bodyLength:b.trim().length,htmlLength:h.length,signature:sig})})()";
+                String probeScript = "(()=>{" + PAGE_CHECK + "const sig=u+'|'+t+'|'+b.length+'|'+h.length+'|'+b.slice(-160);return JSON.stringify({ready:document.readyState==='complete',challenge:challenge,bodyLength:b.trim().length,htmlLength:h.length,signature:sig,path:location.pathname,sample:(document.querySelector('#nr_title,.chapter-title,h1')?.textContent||t)+'|'+b.slice(0,240)+'|'+b.slice(b.length/2,b.length/2+120)})})()";
                 webView.evaluateJavascript(probeScript, value -> {
                     if (finished[0] || pageId != navigation[0]) return;
                     try {
@@ -161,6 +196,40 @@ public class BrowserFetchPlugin extends Plugin {
                             return;
                         }
 
+                        if (advance) {
+                            String path = shubaPath(webView.getUrl());
+                            if (path == null || !path.startsWith(prefix) || (!clicked[0] && !source.equals(path))) {
+                                finishBackgroundPrefetch(call, webView, host, handler, pollTask[0], timeoutTask, finished,
+                                    null, "หยุดเพราะหน้าเว็บไม่ตรงกับตอนหรือเรื่องที่เลือก");
+                                return;
+                            }
+                            if (!clicked[0]) {
+                                clicked[0] = true;
+                                sourceText[0] = probe.optString("sample");
+                                stablePolls[0] = 0;
+                                lastSignature[0] = "";
+                                webView.evaluateJavascript(SHUBA_NEXT, outcome -> {
+                                    if (finished[0] || pageId != navigation[0]) return;
+                                    if ("\"end\"".equals(outcome)) {
+                                        finishBackgroundPrefetch(call, webView, host, handler, pollTask[0], timeoutTask,
+                                            finished, null, "NO_NEXT");
+                                    } else if ("\"blocked\"".equals(outcome)) {
+                                        finishBackgroundPrefetch(call, webView, host, handler, pollTask[0], timeoutTask,
+                                            finished, null, "เว็บไซต์ยังต้องยืนยัน CAPTCHA");
+                                    } else {
+                                        handler.postDelayed(pollTask[0], 450);
+                                    }
+                                });
+                                return;
+                            }
+                            // Also support a client-side route change without onPageStarted.
+                            if (source.equals(path) || !path.equals(probe.optString("path").replaceFirst("/$", ""))
+                                || sourceText[0].equals(probe.optString("sample"))) {
+                                handler.postDelayed(this, 450);
+                                return;
+                            }
+                        }
+
                         String captureScript = "(()=>{" + PAGE_CHECK + "if(challenge)return JSON.stringify({challenge:true});const root=document.documentElement?document.documentElement.cloneNode(true):null;if(root)root.querySelectorAll('script,style,noscript').forEach(n=>n.remove());return JSON.stringify({url:location.href,title:document.title||'',html:root?('<!doctype html>'+root.outerHTML):'',bodyText:document.body?document.body.innerText:''})})()";
                         webView.evaluateJavascript(captureScript, captured -> {
                             if (finished[0] || pageId != navigation[0]) return;
@@ -176,6 +245,14 @@ public class BrowserFetchPlugin extends Plugin {
                                     finishBackgroundPrefetch(call, webView, host, handler, pollTask[0], timeoutTask, finished,
                                         null, challenge ? "เว็บไซต์ยังต้องยืนยัน CAPTCHA" : "ไม่พบเนื้อหาบทที่สมบูรณ์");
                                     return;
+                                }
+                                if (advance) {
+                                    String finalPath = shubaPath(pageUrl);
+                                    if (finalPath == null || !finalPath.startsWith(prefix) || source.equals(finalPath)) {
+                                        finishBackgroundPrefetch(call, webView, host, handler, pollTask[0], timeoutTask,
+                                            finished, null, "ไม่พบตอนใหม่ในเรื่องนี้");
+                                        return;
+                                    }
                                 }
                                 JSObject result = new JSObject();
                                 result.put("url", pageUrl);
@@ -233,12 +310,16 @@ public class BrowserFetchPlugin extends Plugin {
 
             @Override
             public boolean shouldOverrideUrlLoading(WebView view, WebResourceRequest request) {
+                if (advance && request.isForMainFrame()) {
+                    String path = shubaPath(request.getUrl().toString());
+                    return path == null || !path.startsWith(prefix);
+                }
                 String scheme = request.getUrl().getScheme();
                 return !("https".equalsIgnoreCase(scheme) || "http".equalsIgnoreCase(scheme));
             }
         });
 
-        handler.postDelayed(timeoutTask, 12000);
+        handler.postDelayed(timeoutTask, advance ? 24000 : 12000);
         webView.loadUrl(targetUrl);
     }
 
@@ -265,6 +346,8 @@ public class BrowserFetchPlugin extends Plugin {
         webView.destroy();
         call.setKeepAlive(false);
         if ("RATE_LIMITED".equals(error)) call.reject("เว็บไซต์จำกัดการดึงข้อมูล กรุณารอสักครู่แล้วลองใหม่", error);
+        else if ("NO_NEXT".equals(error)) call.reject("ไม่พบปุ่มตอนถัดไป", error);
+        else if (error != null && error.contains("CAPTCHA")) call.reject(error, "WEBVIEW_REQUIRED");
         else if (error != null) call.reject(error);
         else call.resolve(result);
     }

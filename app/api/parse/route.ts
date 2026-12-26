@@ -2,6 +2,7 @@ import { NextRequest, NextResponse } from 'next/server';
 import { parseHTML } from 'linkedom';
 import { Readability } from '@mozilla/readability';
 import { fetchArticleHtml, FetchChallengeError, FetchTransportError, FetchRateLimitError, isChallengePage } from '@/lib/fetchHtml';
+import { shubaPage } from '@/lib/shuba';
 import { findNavigationUrls } from '@/lib/sites';
 
 function processNovelContent(rawHtml: string) {
@@ -70,7 +71,27 @@ export async function POST(req: NextRequest) {
     const domStartedAt = Date.now();
     const { document } = parseHTML(html);
     const domParseMs = Date.now() - domStartedAt;
+    const source = shubaPage(targetUrl);
+    const page = shubaPage(pageUrl);
+    if (source?.chapter && (source.book !== page?.book || source.chapter !== page.chapter)) {
+      return NextResponse.json({ error: 'หน้าที่เปิดไม่ตรงกับตอนที่ขอ' }, { status: 422 });
+    }
     const navUrls = findNavigationUrls(document, pageUrl);
+    const button = source?.chapter ? document.querySelector('#pb_next') : null;
+    if (source?.chapter) {
+      const validLink = (value: string | null) => {
+        if (!value || /^[#?]|^javascript:/i.test(value)) return null;
+        const link = shubaPage(value, pageUrl);
+        return link?.chapter && link.book === source.book && link.chapter !== source.chapter
+          && link.url.startsWith('https://') ? link.url : null;
+      };
+      navUrls.prevUrl = validLink(navUrls.prevUrl);
+      navUrls.nextUrl = button
+        ? ['href', 'data-href', 'data-url'].map(key => validLink(button.getAttribute(key))).find(Boolean) ?? null
+        : validLink(navUrls.nextUrl);
+    }
+    const nextButton = !!button && !navUrls.nextUrl && !button.matches('[disabled],[aria-disabled=true],.disabled');
+    const heading = source?.chapter ? document.querySelector('#nr_title,.chapter-title,h1')?.textContent?.trim() : '';
     const readabilityStartedAt = Date.now();
     const reader = new Readability(document);
     const article = reader.parse();
@@ -94,11 +115,12 @@ export async function POST(req: NextRequest) {
     }
 
     return NextResponse.json({
-      title: article.title || 'ไม่มีชื่อเรื่อง',
+      title: heading || article.title || 'ไม่มีชื่อเรื่อง',
       content: formattedHtml,
       textContent: plainText,
       prevUrl: navUrls.prevUrl,
       nextUrl: navUrls.nextUrl,
+      ...(nextButton ? { nextButton: true } : {}),
       timings: {
         htmlBytes,
         domParseMs,

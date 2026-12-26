@@ -1,15 +1,17 @@
+import { nextInBook, shubaPage } from './shuba';
 import {
-  fetchWithNativeBrowser, prefetchWithNativeBrowser, prefersNativeBrowser, rememberNativeBrowser,
+  fetchWithNativeBrowser, nextShubaPage, prefetchWithNativeBrowser, prefersNativeBrowser, rememberNativeBrowser,
   type NativeBrowserPage,
 } from './nativeBrowserFetch';
 
 type Mode = 'read' | 'prefetch' | 'queue';
-interface Chapter {
+export interface Chapter {
   title: string;
   content: string;
   textContent: string;
   prevUrl: string | null;
   nextUrl: string | null;
+  nextButton?: boolean;
 }
 
 class ParseError extends Error {
@@ -125,4 +127,34 @@ export function runOnce<T>(jobs: Map<string, Promise<T>>, key: string, work: () 
   const job = Promise.resolve().then(work).finally(() => jobs.delete(key));
   jobs.set(key, job);
   return job;
+}
+
+// A JS-only Next button has no target URL until the site's own navigation finishes.
+export async function followShubaButton(
+  from: string, mode: 'queue' | 'prefetch', current: () => boolean,
+): Promise<{ url: string; data: Chapter } | null> {
+  const origin = new URL(from).origin;
+  if ((rateLimits.get(origin) ?? 0) > Date.now()) throw new Error('เว็บไซต์จำกัดการดึงข้อมูล กรุณารอสักครู่');
+  if (!current()) return null;
+  let page: NativeBrowserPage;
+  try {
+    page = await nextShubaPage(from);
+  } catch (error) {
+    const code = (error as { code?: string })?.code;
+    if (code === 'NO_NEXT') return null;
+    if (code === 'RATE_LIMITED') remember(rateLimits, origin, 60_000);
+    if (code !== 'WEBVIEW_REQUIRED' || mode !== 'queue' || !current()) throw error;
+    const confirmed = await fetchWithNativeBrowser(from);
+    if (!confirmed || !current()) throw error;
+    // Only continue after the user has explicitly confirmed the chapter.
+    if (shubaPage(confirmed.url)?.chapter === shubaPage(from)?.chapter &&
+        shubaPage(confirmed.url)?.book === shubaPage(from)?.book) {
+      await parse(from, false, confirmed);
+      return followShubaButton(from, 'prefetch', current);
+    }
+    page = confirmed;
+  }
+  if (!current()) return null;
+  const next = nextInBook(from, page.url);
+  return { url: next.url, data: await parse(next.url, false, page) };
 }
