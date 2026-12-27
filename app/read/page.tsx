@@ -20,7 +20,7 @@ import {
   loadCloudReadingHistory, saveCloudReadingHistory,
 } from '@/lib/cloudPreferences';
 import DetectedGlossaryModal, { DetectedGlossaryItem } from '@/components/DetectedGlossaryModal';
-import { shubaPage } from '@/lib/shuba';
+import { checkShubaChapter, shubaDirectNext, shubaPage } from '@/lib/shuba';
 import { fetchChapterContent, runOnce, followShubaButton, type Chapter } from '@/lib/chapterFetch';
 import { escapeReaderText, restoreCachedReaderContent, extractCopyText, isReaderTargetCurrent, isArticleTargetCurrent, mergeReadingHistory } from '@/lib/readerIntegrity.mjs';
 
@@ -411,7 +411,7 @@ export default function ReaderPage() {
                   chapterCacheRef.current.set(cacheKey, updated);
                   return updated;
                 });
-                if (index === projectSnapshot.chapters.length - 1) {
+                if (index === projectSnapshot.chapters.length - 1 && !shubaDirectNext(targetUrl, savedChapter.title)) {
                   void fetchChapterContent(targetUrl, activeProjectId, 'prefetch', false, isCurrentRequest).then((fresh) => {
                     if ((!fresh?.nextUrl && !fresh?.nextButton) || !isCurrentRequest()) return;
                     const refreshed = { ...(chapterCacheRef.current.get(cacheKey) ?? cachedArticle), nextUrl: fresh.nextUrl, nextButton: fresh.nextButton };
@@ -463,7 +463,7 @@ export default function ReaderPage() {
           syncReaderUrl(targetUrl, activeProjectId, chapter.id);
           saveToHistory(targetUrl, cachedArticle.title, activeProjectId);
           void getStore().updateProject(activeProjectId, { lastReadChapterId: chapter.id }).catch((progressError) => console.warn('Could not update last-read progress:', progressError));
-          if (index === project.chapters.length - 1) {
+          if (index === project.chapters.length - 1 && !shubaDirectNext(targetUrl, chapter.title)) {
             // Recheck a cached final chapter in the background for newly published next chapters.
             void fetchChapterContent(targetUrl, activeProjectId, 'prefetch', false, isCurrentRequest).then((fresh) => {
                 if ((!fresh?.nextUrl && !fresh?.nextButton) || !isCurrentRequest()) return;
@@ -717,11 +717,13 @@ export default function ReaderPage() {
   // Wait for the current chapter to be saved before appending another catalog entry.
   // A background reader never opens a CAPTCHA window or chains beyond one chapter.
   useEffect(() => {
-    if (loading || !projectId || !article?.nextButton || article.nextUrl || !article.sourceUrl
+    if (loading || !projectId || !article?.sourceUrl || article.nextUrl
       || !isArticleTargetCurrent(article, projectId, url) || readerProject?.id !== projectId) return;
     const previous = article.sourceUrl;
     const last = readerProject.chapters[readerProject.chapters.length - 1];
     if (last?.url !== previous || last.status === 'pending' || !shubaPage(previous)?.chapter) return;
+    const direct = shubaDirectNext(previous, last.title);
+    if (!direct && !article.nextButton) return;
     const request = readerRequestRef.current;
     let live = true;
     const current = () => live && request === readerRequestRef.current && activeChapterUrlRef.current === previous
@@ -729,8 +731,11 @@ export default function ReaderPage() {
     const key = projectId + ':' + previous;
     const job = runOnce(prefetchingRef.current, 'button:' + key, async () => {
       if (!current()) return;
-      const next = await followShubaButton(previous, 'prefetch', current);
+      const next = direct
+        ? { url: direct.url, data: await fetchChapterContent(direct.url, projectId, 'prefetch', false, current) }
+        : await followShubaButton(previous, 'prefetch', current);
       if (!next || !current() || next.data.textContent.trim() === article.textContent.trim()) return;
+      if (direct) checkShubaChapter(direct.number, next.data.title);
       const chapter = shubaPage(next.url)?.chapter;
       if (readerProject.chapters.some(c => shubaPage(c.url)?.chapter === chapter)) return;
       const cached = chapterCacheRef.current.get(key) ?? article;
@@ -742,7 +747,7 @@ export default function ReaderPage() {
     void job.catch(error => console.info('Next button prefetch skipped:', error));
     return () => { live = false; };
   }, [loading, projectId, url, article?.sourceUrl, article?.nextUrl, article?.nextButton,
-    article?.projectId, readerProject?.id, readerProject?.chapters.length, readerProject?.chapters.at(-1)?.status]);
+    article?.projectId, readerProject?.id, readerProject?.chapters.length, readerProject?.chapters.at(-1)?.status, readerProject?.chapters.at(-1)?.title]);
 
   // Start fetching the next chapter as soon as the current chapter is available.
   useEffect(() => {

@@ -1,5 +1,5 @@
 import { fetchChapterContent, followShubaButton, type Chapter } from './chapterFetch';
-import { nextInBook, shubaPage } from './shuba';
+import { checkShubaChapter, nextInBook, shubaDirectNext, shubaPage } from './shuba';
 import type { NovelChapter, NovelStore } from './storage';
 
 // Resume from the last stored chapter, including a pending row left by a failed write.
@@ -26,17 +26,24 @@ export async function runShubaQueue(
   };
   if (!current()) return;
   let count = 0;
-  const anchor = await fetchChapterContent(last.url, id, 'queue', false, current);
+  // A saved, numbered chapter is enough to resume without re-opening its WebView.
+  const cached = last.status !== 'pending' && shubaDirectNext(last.url, last.title)
+    ? await store.getChapterContent(id, last.id, { includeTranslatedText: false }) : null;
+  if (!current()) return;
+  const anchor = cached?.url === last.url && (cached.originalText || cached.readerContent)
+    ? { title: last.title, textContent: cached.originalText ?? '', content: cached.readerContent ?? '', prevUrl: null, nextUrl: null }
+    : await fetchChapterContent(last.url, id, 'queue', false, current);
   if (!current()) return;
   if (last.status === 'pending') {
     last = await save(last, anchor);
     if (current()) progress(last, 0);
   }
-  let href = anchor.nextUrl;
-  let previous = anchor.textContent;
+  let previous = anchor;
   while (current() && (limit === 0 || count < limit)) {
     await pause();
     if (!current()) return;
+    const direct = previous.nextUrl ? null : shubaDirectNext(last.url, previous.title);
+    const href = previous.nextUrl ?? direct?.url;
     const clicked = href ? null : await followShubaButton(last.url, 'queue', current, confirmAdvance);
     if (!current()) return;
     if (!href && !clicked) return 'หยุดเพราะยังเปิดตอนถัดไปไม่ได้';
@@ -44,7 +51,13 @@ export async function runShubaQueue(
     if (known.has(next.chapter)) return 'พบตอนที่อยู่ในโปรเจกต์แล้ว จึงหยุดเพื่อป้องกันการวนซ้ำ';
     const data = clicked?.data ?? await fetchChapterContent(next.url, id, 'queue', false, current);
     if (!current()) return;
-    if (data.textContent.trim() === previous.trim()) throw new Error('เนื้อหาซ้ำกับตอนก่อนหน้า จึงหยุดตรวจสอบ');
+    if (direct) checkShubaChapter(direct.number, data.title);
+    const duplicate = previous.textContent.trim()
+      ? data.textContent.trim() === previous.textContent.trim()
+      : data.content.trim() === previous.content.trim();
+    if (duplicate) {
+      throw new Error('เนื้อหาซ้ำกับตอนก่อนหน้า จึงหยุดตรวจสอบ');
+    }
     const ch = await store.ensureChapter(id, {
       url: next.url, title: data.title || 'ตอน ' + next.chapter, order: last.order + 1,
     });
@@ -55,8 +68,7 @@ export async function runShubaQueue(
     if (!current()) return;
     known.add(next.chapter);
     progress(last, ++count);
-    previous = data.textContent;
-    href = data.nextUrl;
+    previous = data;
   }
   return 'ดึงครบตามจำนวนที่เลือกแล้ว';
 }

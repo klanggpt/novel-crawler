@@ -52,3 +52,28 @@ export function shubaNextControls(document: Document): Element[] {
     return (el.textContent?.length ?? 0) < 60 && label(el.textContent);
   });
 }
+
+// Temporary rule for book 339477 only. The reader confirmed the URLs for 55–57.
+// Project order is not a chapter number: a library can contain 1, 50, 51, ...
+export function shubaChapterNumber(title: string): number | null {
+  const match = title.normalize('NFKC').match(/第\s*(\d+)\s*章/);
+  const value = Number(match?.[1]);
+  return Number.isSafeInteger(value) && value > 0 ? value : null;
+}
+
+export function shubaDirectNext(from: string, title: string) {
+  const page = shubaPage(from);
+  if (page?.book !== '339477' || !page.chapter || !page.url.startsWith('https://')) return null;
+  const chapter = shubaChapterNumber(title);
+  const id = Number(page.chapter);
+  if (!chapter || !Number.isSafeInteger(id + 4) || id !== 1635064 + 4 * (chapter - 1)) return null;
+  return { url: new URL('/read/339477/' + (id + 4), page.url).href, number: chapter + 1 };
+}
+
+export function checkShubaChapter(expected: number, title: string) {
+  const found = shubaChapterNumber(title);
+  if (found !== expected) {
+    const message = found ? 'เว็บเปิดตอนที่ ' + found : 'อ่านเลขตอนจากชื่อบทไม่ได้';
+    throw new Error('หยุดก่อนบันทึก · ต้องการตอนที่ ' + expected + ' แต่' + message + ' กรุณาตรวจสอบสารบัญ');
+  }
+}
