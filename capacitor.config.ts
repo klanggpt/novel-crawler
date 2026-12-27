@@ -17,8 +17,8 @@ if (parsedServerUrl && !['https:', 'http:'].includes(parsedServerUrl.protocol)) 
 }
 
 const config: CapacitorConfig = {
-  appId: 'com.klanggpt.novelcrawler',
-  appName: 'Novel Crawler',
+  appId: 'com.klanggpt.novelcrawler.preview',
+  appName: 'Novel Crawler Preview',
   webDir: 'www',
   server: parsedServerUrl
     ? {
