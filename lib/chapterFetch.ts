@@ -4,6 +4,8 @@ import {
   type NativeBrowserPage,
 } from './nativeBrowserFetch';
 
+export const FETCH_DELAY_MS = 700;
+
 type Mode = 'read' | 'prefetch' | 'queue';
 export interface Chapter {
   title: string;
@@ -57,9 +59,14 @@ function remember(map: Map<string, number>, key: string, duration: number) {
   map.set(key, Date.now() + duration);
 }
 
+function chapterMiss() {
+  return Object.assign(new Error('ไม่พบตอนที่ URL นี้'), { code: 'CHAPTER_MISS' });
+}
+
 export async function fetchChapterContent(
   url: string, projectId: string | null, mode: Mode, forceRender = false,
   current: () => boolean = () => true,
+  probe = false,
 ): Promise<Chapter> {
   const origin = new URL(url).origin;
   if ((rateLimits.get(origin) ?? 0) > Date.now()) {
@@ -76,12 +83,14 @@ export async function fetchChapterContent(
         remember(rateLimits, origin, 60_000);
         throw error;
       }
+      if (probe && [404, 422].includes(error.status)) throw chapterMiss();
       const challenge = error.status === 428 || error.code === 'WEBVIEW_REQUIRED';
       if (!challenge && error.code !== 'DIRECT_FETCH_FAILED' && error.status !== 422) throw error;
       if (challenge && projectId) {
         rememberNativeBrowser(projectId);
         native = prefersNativeBrowser(projectId);
       }
+      if (probe && !native) throw error;
       failure = error;
     }
   }
@@ -93,17 +102,25 @@ export async function fetchChapterContent(
   if (!forceRender && !recentMiss && (mode === 'prefetch' || native)) {
     if (!current()) throw failure;
     try {
+      const started = performance.now();
       const page = await prefetchWithNativeBrowser(url);
+      console.info('[ReaderWebViewTiming]', { mode, probe, elapsedMs: Math.round(performance.now() - started) });
       if (!page) throw failure;
       const data = await parse(url, false, page);
       lastMiss.delete(key);
       if (projectId) rememberNativeBrowser(projectId);
       return data;
     } catch (error) {
-      if ((error as { code?: string })?.code === 'RATE_LIMITED') {
+      const code = (error as { code?: string })?.code;
+      if (code === 'RATE_LIMITED' || (error instanceof ParseError && error.status === 429)) {
         remember(rateLimits, origin, 60_000);
         throw error;
       }
+      // Android can time out on a short 404 body before the parser sees it.
+      // Never open the interactive browser for a guessed missing chapter.
+      if (probe && (code === 'SOURCE_TIMEOUT' || (error instanceof ParseError && [404, 422].includes(error.status))
+        || (error instanceof Error && error.message === 'ไม่พบเนื้อหาบทที่สมบูรณ์'))) throw chapterMiss();
+      if (probe && code !== 'WEBVIEW_REQUIRED' && !(error instanceof ParseError && error.status === 428)) throw error;
       if (error instanceof ParseError && ![422, 428].includes(error.status)) throw error;
       remember(lastMiss, key, 30_000);
       if (mode === 'prefetch') throw error;

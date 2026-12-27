@@ -73,7 +73,8 @@ export interface NovelStore {
   renameProject(id: string, title: string): Promise<NovelProject | null>;
   updateProject(
     id: string,
-    patch: Partial<Pick<NovelProject, 'title' | 'coverUrl' | 'translationProfile' | 'glossary' | 'glossaryTypes' | 'glossaryMetadata' | 'glossaryDetection' | 'glossaryMode' | 'lastReadChapterId' | 'wordReplacements'>>
+    patch: Partial<Pick<NovelProject, 'title' | 'coverUrl' | 'translationProfile' | 'glossary' | 'glossaryTypes' | 'glossaryMetadata' | 'glossaryDetection' | 'glossaryMode' | 'lastReadChapterId' | 'wordReplacements'>>,
+    options?: { skipReload?: boolean }
   ): Promise<NovelProject | null>;
   deleteGlossaryTerms(projectId: string, sourceTerms: string[]): Promise<NovelProject | null>;
   deleteChapters(projectId: string, chapterIds: string[]): Promise<NovelProject | null>;

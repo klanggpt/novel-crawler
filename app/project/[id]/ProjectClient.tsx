@@ -19,13 +19,9 @@ import { runShubaQueue } from '@/lib/shubaQueue';
 import { shubaPage } from '@/lib/shuba';
 import { fetchWithNativeBrowser, rememberNativeBrowser } from '@/lib/nativeBrowserFetch';
 import { isCloudflareChallengeMarkup } from '@/lib/readerIntegrity.mjs';
-import { fetchChapterContent } from '@/lib/chapterFetch';
+import { FETCH_DELAY_MS, fetchChapterContent } from '@/lib/chapterFetch';
 
 const sleep = (ms: number) => new Promise<void>((r) => setTimeout(r, ms));
-
-// ค่าปริยายช่องว่างระหว่างดึงแต่ละบท (กันเว็บต้นทาง rate-limit)
-// ภายหลังจะยอมรับการตั้งค่าเฉพาะเว็บต้นทางแทนค่าคงที่นี้
-const FETCH_DELAY_MS = 700;
 
 function htmlToPlainText(html: string): string {
   if (typeof DOMParser === 'undefined') return html.replace(/<[^>]*>/g, ' ').replace(/&nbsp;/g, ' ').trim();
@@ -506,7 +502,7 @@ export default function ProjectClient({ id }: { id: string }) {
             .sort((a, b) => a.order - b.order),
         } : prev);
         setAutoNotice('เพิ่มแล้ว ' + count + (autoLimit ? ' / ' + autoLimit : '') + ' ตอน · ' + chapter.title);
-      }, () => sleep(1500), reason => window.confirm(
+      }, () => sleep(FETCH_DELAY_MS), reason => window.confirm(
         reason + '\n\nเปิดเว็บเพื่อไปต่อไหม? แตะ “下一章” (ตอนถัดไป) แล้วกด “ยืนยันและส่งเนื้อหาบท” เมื่อเห็นตอนใหม่ แอปจะบันทึกแล้วดึงต่อจากตอนนั้น'
       ));
       if (current()) setAutoNotice((reason || 'เสร็จแล้ว') + ' · เพิ่ม ' + done + ' ตอน');

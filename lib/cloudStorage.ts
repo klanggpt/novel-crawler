@@ -78,6 +78,12 @@ async function currentUserId(): Promise<string> {
   return data.user.id;
 }
 
+// Share only concurrent reads. A subsequent request always revalidates the user.
+let readingUser: Promise<string> | undefined;
+function readerUserId() {
+  return readingUser ??= currentUserId().finally(() => { readingUser = undefined; });
+}
+
 async function loadProjectRows(projectId?: string) {
   const supabase = getSupabase(); const pageSize = 500; const rows: ProjectRow[] = [];
   for (let offset = 0; ; offset += pageSize) {
@@ -221,13 +227,14 @@ export const supabaseStore: NovelStore = {
   },
 
   async getProject(id) {
-    await currentUserId();
+    await readerUserId();
     return loadOneProject(id);
   },
 
   async getChapterContent(projectId, chapterId, options = {}) {
-    const userId = await currentUserId();
-    const row = await getChapterRow(projectId, chapterId);
+    const started = performance.now();
+    const [userId, row] = await Promise.all([readerUserId(), getChapterRow(projectId, chapterId)]);
+    const metadata = performance.now();
     if (!row) return null;
     const includeOriginalText = options.includeOriginalText !== false;
     const includeTranslatedText = options.includeTranslatedText !== false;
@@ -242,10 +249,13 @@ export const supabaseStore: NovelStore = {
       includeTranslatedText && row.translated_storage_provider === 'supabase'
         ? readText(row.translated_storage_path)
         : Promise.resolve(undefined),
-      includeTranslatedText
+      includeTranslatedText && row.translated_storage_path
         ? readText(contentPath(userId, projectId, row.id, 'pre-proofread'), true)
         : Promise.resolve(undefined),
     ]);
+    console.info('[ReaderStorageTiming]', {
+      metadataMs: Math.round(metadata - started), filesMs: Math.round(performance.now() - metadata),
+    });
     if (originalText !== undefined) chapter.originalText = originalText;
     if (readerContent !== undefined) chapter.readerContent = readerContent;
     if (translatedText !== undefined) chapter.translatedText = translatedText;
@@ -284,7 +294,7 @@ export const supabaseStore: NovelStore = {
     return this.updateProject(id, { title });
   },
 
-  async updateProject(id, patch) {
+  async updateProject(id, patch, options) {
     const userId = await currentUserId();
     const supabase = getSupabase();
     const update: Record<string, unknown> = { updated_at: new Date().toISOString() };
@@ -350,7 +360,7 @@ export const supabaseStore: NovelStore = {
         if (error) throw error;
       }
     }
-    return loadOneProject(id);
+    return options?.skipReload ? null : loadOneProject(id);
   },
 
   async deleteGlossaryTerms(projectId, sourceTerms) {
