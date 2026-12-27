@@ -347,7 +347,7 @@ test('existing APK can resume an explicit queue after NO_NEXT, while silent pref
   }
 });
 
-test('book 339477 uses the verified +4 sequence only for matching chapter headings and IDs', () => {
+test('book 339477 uses the normal stride only for matching chapter headings and IDs', () => {
   for (const [no, id] of [[1, 1635064], [50, 1635260], [54, 1635276], [55, 1635280], [56, 1635284]]) {
     assert.deepEqual(shuba.shubaDirectNext(link(id) + '?x=1#top', '第 ' + no + ' 章 title'),
       { number: no + 1, url: link(id + 4) });
@@ -358,6 +358,21 @@ test('book 339477 uses the verified +4 sequence only for matching chapter headin
     [link(1635276).replace('339477', '339478'), '第54章'],
     [link(1635276).replace('69shuba.tw', 'other.org'), '第54章'],
   ]) assert.equal(shuba.shubaDirectNext(from, title), null);
+});
+
+test('book 339477 resolves the 59–63 chapter IDs independently of previous deltas', () => {
+  for (const [chapter, from, to] of [
+    [59, 1635296, 1635299],
+    [60, 1635299, 1635304],
+    [61, 1635304, 1635308],
+    [62, 1635308, 1635312],
+  ]) {
+    assert.deepEqual(shuba.shubaDirectNext(link(from), '第' + chapter + '章'),
+      { url: link(to), number: chapter + 1 });
+  }
+  assert.equal(shuba.shubaDirectNext(link(1635300), '第60章'), null);
+  assert.equal(shuba.shubaDirectNext(link(1635299), '第59章'), null);
+  assert.equal(shuba.shubaDirectNext(link(1635299).replace('339477', '339478'), '第60章'), null);
 });
 
 function directQueueFixture({ titleFor = n => '第' + n + '章', sameBody = false, stopAt, href } = {}) {
@@ -382,7 +397,8 @@ function directQueueFixture({ titleFor = n => '第' + n + '章', sameBody = fals
       assert.equal(mode, 'queue');
       assert.equal(id, 'p');
       calls.push(url);
-      const n = (Number(shuba.shubaPage(url).chapter) - 1635064) / 4 + 1;
+      assert.notEqual(url, link(1635300), 'chapter 60 does not have the regular ID');
+      const n = url === link(1635299) ? 60 : (Number(shuba.shubaPage(url).chapter) - 1635064) / 4 + 1;
       if (n === stopAt) active = false;
       return { title: titleFor(n), content: '<p>' + (sameBody ? 54 : n) + '</p>', textContent: String(n),
         nextButton: true, nextUrl: href ?? null };
@@ -397,6 +413,7 @@ test('resume from 54 and save ten new chapters without a click or reloading the 
   await q.run(10);
   assert.equal(q.calls.length, 10);
   assert.deepEqual(q.calls.slice(0, 3), [1635280, 1635284, 1635288].map(link));
+  assert.deepEqual(q.calls.slice(4, 9), [1635296, 1635299, 1635304, 1635308, 1635312].map(link));
   assert.equal(q.rows[5].status, 'translated');
   assert.equal(q.rows.length, 16);
   assert.equal(q.rows.at(-1).title, '第64章');
@@ -422,4 +439,16 @@ test('a real same-book next link takes precedence if the site changes the sequen
   await q.run(2);
   assert.deepEqual(q.calls, [link(1635280), link(2000001)]);
   assert.equal(q.rows.at(-1).title, '第56章');
+});
+
+test('resume at chapter 60 from cache and reject a mismatched title before saving', async () => {
+  const q = directQueueFixture();
+  await q.run(6);
+  assert.equal(q.rows.at(-1).url, link(1635299));
+  await q.run(3);
+  assert.deepEqual(q.calls.slice(6), [1635304, 1635308, 1635312].map(link));
+  const mismatch = directQueueFixture({ titleFor: n => '第' + (n === 60 ? 61 : n) + '章' });
+  await assert.rejects(mismatch.run(10), /ต้องการตอนที่ 60/);
+  assert.equal(mismatch.rows.at(-1).url, link(1635296));
+  assert.equal(mismatch.calls.at(-1), link(1635299));
 });
