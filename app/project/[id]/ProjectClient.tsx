@@ -506,7 +506,9 @@ export default function ProjectClient({ id }: { id: string }) {
             .sort((a, b) => a.order - b.order),
         } : prev);
         setAutoNotice('เพิ่มแล้ว ' + count + (autoLimit ? ' / ' + autoLimit : '') + ' ตอน · ' + chapter.title);
-      }, () => sleep(1500));
+      }, () => sleep(1500), reason => window.confirm(
+        reason + '\n\nเปิดเว็บเพื่อไปต่อไหม? แตะ “下一章” (ตอนถัดไป) แล้วกด “ยืนยันและส่งเนื้อหาบท” เมื่อเห็นตอนใหม่ แอปจะบันทึกแล้วดึงต่อจากตอนนั้น'
+      ));
       if (current()) setAutoNotice((reason || 'เสร็จแล้ว') + ' · เพิ่ม ' + done + ' ตอน');
     } catch (error) {
       if (current()) setAutoNotice('หยุดหลังเพิ่ม ' + done + ' ตอน · ' +

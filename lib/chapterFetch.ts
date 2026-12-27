@@ -132,6 +132,7 @@ export function runOnce<T>(jobs: Map<string, Promise<T>>, key: string, work: () 
 // A JS-only Next button has no target URL until the site's own navigation finishes.
 export async function followShubaButton(
   from: string, mode: 'queue' | 'prefetch', current: () => boolean,
+  confirmAdvance?: (message: string) => boolean,
 ): Promise<{ url: string; data: Chapter } | null> {
   const origin = new URL(from).origin;
   if ((rateLimits.get(origin) ?? 0) > Date.now()) throw new Error('เว็บไซต์จำกัดการดึงข้อมูล กรุณารอสักครู่');
@@ -143,12 +144,19 @@ export async function followShubaButton(
     const code = (error as { code?: string })?.code;
     if (code === 'NO_NEXT') return null;
     if (code === 'RATE_LIMITED') remember(rateLimits, origin, 60_000);
-    if (code !== 'WEBVIEW_REQUIRED' || mode !== 'queue' || !current()) throw error;
+    if (mode !== 'queue' || !current()) throw error;
+    const reason = (error as { message?: string })?.message || '';
+    // The first Auto Fetch APK reports only a message. Newer builds identify the phase.
+    const timedOut = ['SOURCE_TIMEOUT', 'NEXT_TIMEOUT', 'CONTENT_TIMEOUT'].includes(code ?? '')
+      || reason === 'หมดเวลารอดึงบทถัดไป';
+    if (!timedOut && code !== 'WEBVIEW_REQUIRED') throw error;
+    if (timedOut && (!confirmAdvance?.(reason) || !current())) throw error;
     const confirmed = await fetchWithNativeBrowser(from);
     if (!confirmed || !current()) throw error;
-    // Only continue after the user has explicitly confirmed the chapter.
-    if (shubaPage(confirmed.url)?.chapter === shubaPage(from)?.chapter &&
-        shubaPage(confirmed.url)?.book === shubaPage(from)?.book) {
+    const selected = shubaPage(confirmed.url);
+    const original = shubaPage(from);
+    if (selected?.chapter && selected.chapter === original?.chapter && selected.book === original.book) {
+      if (timedOut) throw new Error('ยังอยู่ตอนเดิม ให้แตะ 下一章 ก่อนกดส่งเนื้อหาบท');
       await parse(from, false, confirmed);
       return followShubaButton(from, 'prefetch', current);
     }
