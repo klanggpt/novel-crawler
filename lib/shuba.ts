@@ -69,14 +69,19 @@ export function shubaDirectNext(from: string, title: string, history: SavedPage[
   const chapter = shubaChapterNumber(title);
   if (page?.book !== '339477' || !page.chapter || !page.url.startsWith('https://') || !chapter) return null;
   const id = Number(page.chapter);
-  if (id <= 0 || !Number.isSafeInteger(id + 5) || !Number.isSafeInteger(chapter + 1)) return null;
-  const tail = history.slice(-3);
-  const steadyThree = tail.length === 3 && tail.every((item, i) => {
-    const saved = shubaPage(item.url);
-    return saved?.book === page.book && Number(saved.chapter) === id - (2 - i) * 3
-      && shubaChapterNumber(item.title) === chapter - (2 - i);
-  });
-  const strides = steadyThree ? [3, 4, 5] : [4, 3, 5];
+  if (id <= 0 || !Number.isSafeInteger(id + 6) || !Number.isSafeInteger(chapter + 1)) return null;
+  // Recover the last successful step even after restarting the reader. A gap
+  // in the shelf or a chapter from another book is not evidence of a stride.
+  const last = history.at(-1);
+  const previous = history.at(-2);
+  const priorPage = previous && shubaPage(previous.url);
+  const step = priorPage?.chapter && priorPage.book === page.book && previous
+    && last?.url === from && shubaChapterNumber(last.title) === chapter
+    && shubaChapterNumber(previous.title) === chapter - 1
+    ? id - Number(priorPage.chapter) : 0;
+  const preferred = step >= 1 && step <= 6 ? step : 4;
+  // Prioritize nearby IDs. At equal distance, try the common steps before the extremes.
+  const strides = [4, 3, 5, 2, 1, 6].sort((a, b) => Math.abs(a - preferred) - Math.abs(b - preferred));
   return {
     number: chapter + 1,
     urls: strides.map(step => new URL('/read/339477/' + (id + step), page.url).href),
@@ -95,34 +100,51 @@ export async function findShubaNext(
   previous: Pick<Chapter, 'textContent' | 'content'>, known: Set<string | undefined | null>,
   current: () => boolean, pause: () => Promise<void>, read: (url: string) => Promise<Chapter>,
 ) {
-  let attempts = 0;
-  let reason = 'ไม่พบหน้าตอนที่ตรงกัน';
-  for (const url of plan.urls) {
+  const results: string[] = [];
+  const remaining = plan.urls.map(url => ({ url, id: Number(shubaPage(url)?.chapter) }))
+    .filter(candidate => !known.has(String(candidate.id)));
+  while (remaining.length) {
     if (!current()) return null;
-    if (known.has(shubaPage(url)?.chapter)) continue;
-    if (attempts++) await pause();
+    const { url, id } = remaining.shift()!;
+    if (results.length) await pause();
     if (!current()) return null;
     const started = performance.now();
+    const attempt = results.length + 1;
     let data: Chapter;
     try {
       data = await read(url);
     } catch (error) {
-      if ((error as { code?: string })?.code === 'CHAPTER_MISS') continue;
-      throw error;
+      if ((error as { code?: string })?.code !== 'CHAPTER_MISS') throw error;
+      results.push(id + ' → อ่านหน้าไม่ได้');
+      continue;
     } finally {
-      console.info('[ShubaProbe]', { attempt: attempts, elapsedMs: Math.round(performance.now() - started) });
+      console.info('[ShubaProbe]', { attempt, elapsedMs: Math.round(performance.now() - started) });
     }
     if (!current()) return null;
     const found = shubaChapterNumber(data.title);
+    if (!found) {
+      results.push(id + ' → ไม่พบเลขตอน');
+      continue;
+    }
     if (found !== plan.number) {
-      reason = found ? 'เว็บเปิดตอนที่ ' + found : 'อ่านเลขตอนจากชื่อบทไม่ได้';
+      results.push(id + ' → ตอน ' + found);
+      // Try lower IDs after an overshoot and higher IDs after an undershoot.
+      // Keep the other side as a last resort in case a stale page misled us.
+      const direction = found > plan.number ? -1 : 1;
+      const rank = (candidate: number) => {
+        const distance = (candidate - id) * direction;
+        return distance > 0 ? distance : 6 - distance;
+      };
+      remaining.sort((a, b) => rank(a.id) - rank(b.id));
       continue;
     }
     if (sameShubaContent(previous, data)) {
-      reason = 'เนื้อหาซ้ำกับตอนก่อนหน้า';
+      results.push(id + ' → เนื้อหาซ้ำ');
       continue;
     }
     return { url, data };
   }
-  throw new Error('หยุดก่อนบันทึก · ต้องการตอนที่ ' + plan.number + ' แต่' + reason + ' กรุณาตรวจสอบสารบัญ');
+  if (!current()) return null;
+  const detail = results.length ? 'ลอง URL ID ' + results.join(' · ') : 'ทุก URL อยู่ในโปรเจกต์แล้ว';
+  throw new Error('หยุดก่อนบันทึก · ต้องการตอนที่ ' + plan.number + ' · ' + detail + ' · กรุณาตรวจสอบสารบัญ');
 }

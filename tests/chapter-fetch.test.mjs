@@ -347,17 +347,17 @@ test('existing APK can resume an explicit queue after NO_NEXT, while silent pref
   }
 });
 
-// Observed suffixes for chapters 50–94, including the changes at 60, 69, 80 and 86.
+// Observed suffixes for chapters 50–100, including the confirmed +2 at chapter 100.
 const observed = [
   260,264,268,272,276,280,284,288,292,296,299,304,308,312,316,320,324,328,332,335,
   339,343,348,351,356,360,364,368,372,376,381,385,388,392,396,400,405,408,411,414,
-  417,420,423,426,429,
+  417,420,423,426,429,432,435,438,441,444,446,
 ].map(id => link(1635000 + id));
 const miss = () => Object.assign(Error('not found'), { code: 'CHAPTER_MISS' });
 
 test('only numbered HTTPS chapters of book 339477 get relative candidates', () => {
   assert.deepEqual(shuba.shubaDirectNext(link(1635299) + '?x=1#top', '第 ６０ 章 title'),
-    { number: 61, urls: [1635303, 1635302, 1635304].map(link) });
+    { number: 61, urls: [1635303, 1635302, 1635304, 1635301, 1635305, 1635300].map(link) });
   for (const [from, title] of [
     [link(1635276), '番外'], [link(0), '第54章'], [link(Number.MAX_SAFE_INTEGER), '第54章'],
     [link(1635276).replace('https:', 'http:'), '第54章'],
@@ -366,20 +366,20 @@ test('only numbered HTTPS chapters of book 339477 get relative candidates', () =
   ]) assert.equal(shuba.shubaDirectNext(from, title), null);
 });
 
-test('all 44 observed steps fit, and two consecutive +3 steps change priority', () => {
+test('historical steps fit, and only consecutive chapters inform the next prediction', () => {
   const history = [];
-  let first = 0;
   observed.forEach((url, index) => {
     const title = '第' + (index + 50) + '章';
     history.push({ url, title });
     const plan = shuba.shubaDirectNext(url, title, history);
-    if (index === 44) return assert.deepEqual(plan.urls, [1635432, 1635433, 1635434].map(link));
+    if (index === 50) return assert.equal(plan.urls[0], link(1635448));
     assert.ok(plan.urls.includes(observed[index + 1]));
-    if (plan.urls[0] === observed[index + 1]) first++;
+    const lastStep = index ? Number(url.slice(-3)) - Number(observed[index-1].slice(-3)) : 4;
+    assert.equal(plan.urls[0], link(Number(url.split('/').at(-1)) + lastStep));
   });
-  assert.equal(first, 33);
+
   history.at(-2).title = '第90章';
-  assert.equal(shuba.shubaDirectNext(observed.at(-1), '第94章', history).urls[0], link(1635433));
+  assert.equal(shuba.shubaDirectNext(observed.at(-1), '第100章', history).urls[0], link(1635450));
 });
 
 function directQueueFixture({ titleFor = n => '第' + n + '章', sameBody = false, stopAt, href } = {}) {
@@ -418,9 +418,9 @@ function directQueueFixture({ titleFor = n => '第' + n + '章', sameBody = fals
 test('resume from 54 and save ten new chapters without a click or reloading the seed', async () => {
   const q = directQueueFixture();
   await q.run(10);
-  assert.equal(q.calls.length, 13);
+  assert.equal(q.calls.length, 15);
   assert.deepEqual(q.calls.slice(0, 3), [1635280, 1635284, 1635288].map(link));
-  assert.deepEqual(q.calls.slice(4, 12), [296,300,299,303,302,304,308,312].map(n => link(1635000+n)));
+  assert.deepEqual(q.calls.slice(4, 14), [296,300,299,302,303,301,304,309,308,312].map(n => link(1635000+n)));
   assert.equal(q.rows[5].status, 'translated');
   assert.equal(q.rows.length, 16);
   assert.equal(q.rows.at(-1).title, '第64章');
@@ -432,7 +432,8 @@ test('a guessed URL never writes wrong, unnumbered, repeated or cancelled conten
     const q = directQueueFixture({ titleFor: () => bad });
     await assert.rejects(q.run(10), /ต้องการตอนที่ 55/);
     assert.equal(q.rows.length, 6);
-    assert.deepEqual(q.calls, [1635280,1635279,1635281].map(link));
+    assert.equal(q.calls[0], link(1635280));
+    assert.deepEqual([...q.calls].sort(), [277,278,279,280,281,282].map(n => link(1635000+n)));
   }
   const dup = directQueueFixture({ sameBody: true });
   await assert.rejects(dup.run(10), /เนื้อหาซ้ำ/);
@@ -453,11 +454,11 @@ test('resume at chapter 60 from cache and reject a mismatched title before savin
   await q.run(6);
   assert.equal(q.rows.at(-1).url, link(1635299));
   await q.run(3);
-  assert.deepEqual(q.calls.slice(7), [1635303, 1635302, 1635304, 1635308, 1635312].map(link));
+  assert.deepEqual(q.calls.slice(7), [302,303,301,304,309,308,312].map(n => link(1635000+n)));
   const mismatch = directQueueFixture({ titleFor: n => '第' + (n === 60 ? 61 : n) + '章' });
   await assert.rejects(mismatch.run(10), /ต้องการตอนที่ 60/);
   assert.equal(mismatch.rows.at(-1).url, link(1635296));
-  assert.deepEqual(mismatch.calls.slice(-3), [1635300, 1635299, 1635301].map(link));
+  assert.deepEqual(mismatch.calls.slice(5,8), [1635300, 1635299, 1635298].map(link));
 });
 
 test('the queue learns +3 during a run and persists only matched pages across restarts', async () => {
@@ -466,8 +467,10 @@ test('the queue learns +3 during a run and persists only matched pages across re
   assert.equal(q.rows.at(-1).title, '第89章');
   assert.equal(q.calls.at(-1), observed[39]);
   const calls = q.calls.length;
-  await q.run(5);
-  assert.deepEqual(q.calls.slice(calls), observed.slice(-5));
+  await q.run(10);
+  assert.deepEqual(q.calls.slice(calls), observed.slice(40, 50));
+  await q.run(1);
+  assert.equal(q.rows.at(-1).url, link(1635446));
   assert.deepEqual(q.rows.slice(1).map(row => row.url), observed);
 });
 
@@ -478,10 +481,10 @@ test('wrong heading, then duplicate text, then the requested chapter, with pacin
     async url => {
       events.push(url);
       return { ...ok, title: url === plan.urls[0] ? '第62章' : '第61章',
-        ...(url === plan.urls[2] ? { content: 'new', textContent: 'new' } : {}) };
+        ...(url === link(1635301) ? { content: 'new', textContent: 'new' } : {}) };
     });
-  assert.equal(result.url, plan.urls[2]);
-  assert.deepEqual(events, [plan.urls[0], 'wait', plan.urls[1], 'wait', plan.urls[2]]);
+  assert.equal(result.url, link(1635301));
+  assert.deepEqual(events, [plan.urls[0], 'wait', plan.urls[1], 'wait', link(1635301)]);
 });
 
 test('a cancelled retry, a CAPTCHA, rate limit or transport failure never advances to another candidate', async () => {
@@ -511,4 +514,70 @@ test('missing hidden pages retry silently, while verification pauses and rate li
   }, async () => Response.json({ error: 'no chapter' }, { status: 422 }));
   await assert.rejects(api.fetchChapterContent(link(100), 'p', 'queue', false, () => true, true),
     { code: 'CHAPTER_MISS' });
+});
+
+const recent = [438,441,444].map((suffix, i) => ({
+  url: link(1635000 + suffix), title: '第' + (97 + i) + '章', id: 's' + i, order: i, status: 'fetched',
+}));
+const plan100 = () => shuba.shubaDirectNext(recent[2].url, recent[2].title, recent);
+const sampleChapter = n => ({ title: '第' + n + '章', textContent: String(n), content: '<p>' + n + '</p>' });
+
+test('99 to 100: reverse immediately after overshooting, ignore misses and remember the verified +2', async () => {
+  for (const overshoot of [447,448,449]) {
+    const ids = [];
+    const found = await shuba.findShubaNext(plan100(), sampleChapter(99), new Set(), () => true, async () => {},
+      async url => {
+        const suffix = Number(url.slice(-3));
+        ids.push(suffix);
+        if (suffix === overshoot) return sampleChapter(101);
+        if (overshoot === 449 && suffix === 448) return sampleChapter(99);
+        if (suffix === 446) return sampleChapter(100);
+        throw miss();
+      });
+    assert.equal(found.url, link(1635446));
+    assert.equal(ids.at(-2), overshoot);
+    assert.equal(ids.at(-1), 446);
+    const history = [...recent, { url: found.url, title: found.data.title }];
+    assert.equal(shuba.shubaDirectNext(found.url, found.data.title, history).urls[0], link(1635448));
+  }
+});
+
+test('failed searches include heading outcomes as well as missing IDs', async () => {
+  await assert.rejects(shuba.findShubaNext(plan100(), sampleChapter(99), new Set(), () => true, async () => {},
+    async url => {
+      if (url === link(1635447)) return sampleChapter(101);
+      if (url === link(1635446)) return sampleChapter(99);
+      throw miss();
+    }), /1635447 → ตอน 101 · 1635446 → ตอน 99 .*1635448 → อ่านหน้าไม่ได้/);
+});
+
+test('a lower heading directs the next attempt upward', async () => {
+  const ids = [];
+  const result = await shuba.findShubaNext(plan100(), sampleChapter(99), new Set(), () => true, async () => {},
+    async url => {
+      const suffix = Number(url.slice(-3));
+      ids.push(suffix);
+      return sampleChapter(suffix === 447 ? 99 : 100);
+    });
+  assert.equal(result.url, link(1635448));
+  assert.deepEqual(ids, [447,448]);
+});
+
+test('probe both limits +1 and +6, never repeat URLs, and report each attempted ID on failure', async () => {
+  for (const expected of [445,450]) {
+    const result = await shuba.findShubaNext(plan100(), sampleChapter(99), new Set(), () => true, async () => {},
+      async url => {
+        if (url !== link(1635000 + expected)) throw miss();
+        return sampleChapter(100);
+      });
+    assert.equal(result.url, link(1635000 + expected));
+  }
+  const seen = [];
+  await assert.rejects(shuba.findShubaNext(plan100(), sampleChapter(99), new Set(['1635448']), () => true,
+    async () => {}, async url => { seen.push(url); throw miss(); }), err => {
+      assert.match(err.message, /ต้องการตอนที่ 100/);
+      for (const url of seen) assert.ok(err.message.includes(url.split('/').at(-1)));
+      return true;
+    });
+  assert.deepEqual(seen.sort(), [445,446,447,449,450].map(s => link(1635000+s)));
 });
