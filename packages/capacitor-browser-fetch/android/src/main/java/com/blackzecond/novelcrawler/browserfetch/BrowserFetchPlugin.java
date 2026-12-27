@@ -104,7 +104,7 @@ public class BrowserFetchPlugin extends Plugin {
 
     private static final String SHUBA_NEXT =
         "(()=>{" + PAGE_CHECK
-        + "if(challenge||document.readyState!=='complete')return 'blocked';"
+        + "if(challenge||document.readyState==='loading')return 'blocked';"
         + "const btn=document.getElementById('pb_next');"
         + "if(!btn||btn.matches('[disabled],[aria-disabled=true],.disabled')||!btn.getClientRects().length)return 'end';"
         + "btn.click();return 'clicked'})()";
@@ -113,7 +113,11 @@ public class BrowserFetchPlugin extends Plugin {
         final String source = advance ? shubaPath(targetUrl) : null;
         final String prefix = source == null ? "" : source.substring(0, source.lastIndexOf('/') + 1);
         final boolean[] clicked = { false };
+        final boolean shuba = shubaPath(targetUrl) != null;
         final String[] sourceText = { null };
+        final int[] sourceNavigation = { -1 };
+        final boolean[] arrived = { false };
+        final int[] buttonPolls = { 0 };
         View content = getActivity().findViewById(android.R.id.content);
         if (!(content instanceof ViewGroup)) {
             call.setKeepAlive(false);
@@ -127,7 +131,10 @@ public class BrowserFetchPlugin extends Plugin {
         webView.setFocusable(false);
         webView.setImportantForAccessibility(View.IMPORTANT_FOR_ACCESSIBILITY_NO_HIDE_DESCENDANTS);
         webView.setBackgroundColor(Color.TRANSPARENT);
-        webView.setLayoutParams(new ViewGroup.LayoutParams(1, 1));
+        // The chapter controls are responsive. Keep the invisible view behind the app
+        // with a real phone viewport, so it never intercepts the reader's touches.
+        int size = shuba ? ViewGroup.LayoutParams.MATCH_PARENT : 1;
+        webView.setLayoutParams(new ViewGroup.LayoutParams(size, size));
         webView.getSettings().setJavaScriptEnabled(true);
         webView.getSettings().setDomStorageEnabled(true);
         webView.getSettings().setLoadsImagesAutomatically(false);
@@ -139,7 +146,7 @@ public class BrowserFetchPlugin extends Plugin {
         cookies.setAcceptCookie(true);
         cookies.setAcceptThirdPartyCookies(webView, false);
         webView.setWebChromeClient(new WebChromeClient());
-        host.addView(webView);
+        host.addView(webView, 0);
 
         final Handler handler = new Handler(Looper.getMainLooper());
         final boolean[] finished = { false };
@@ -150,7 +157,9 @@ public class BrowserFetchPlugin extends Plugin {
         final int[] challengePolls = { 0 };
         final Runnable timeoutTask = () -> finishBackgroundPrefetch(
             call, webView, host, handler, pollTask[0], null, finished,
-            null, "หมดเวลารอดึงบทถัดไป"
+            null, !shuba ? "หมดเวลารอดึงบทถัดไป"
+                : !clicked[0] ? "SOURCE_TIMEOUT"
+                : !arrived[0] ? "NEXT_TIMEOUT" : "CONTENT_TIMEOUT"
         );
 
         pollTask[0] = new Runnable() {
@@ -158,7 +167,14 @@ public class BrowserFetchPlugin extends Plugin {
             public void run() {
                 if (finished[0]) return;
                 final int pageId = navigation[0];
-                String probeScript = "(()=>{" + PAGE_CHECK + "const sig=u+'|'+t+'|'+b.length+'|'+h.length+'|'+b.slice(-160);return JSON.stringify({ready:document.readyState==='complete',challenge:challenge,bodyLength:b.trim().length,htmlLength:h.length,signature:sig,path:location.pathname,sample:(document.querySelector('#nr_title,.chapter-title,h1')?.textContent||t)+'|'+b.slice(0,240)+'|'+b.slice(b.length/2,b.length/2+120)})})()";
+                String probeScript = "(()=>{" + PAGE_CHECK + "const shuba=" + shuba + ";"
+                    + "const node=shuba&&document.querySelector('#nr_content,#nr1,#chaptercontent,.chapter-content,.txtnav,.read-content,article,#content');"
+                    + "const text=(node&&(node.innerText||node.textContent)||b).trim();"
+                    + "const sample=text.slice(0,180)+'|'+text.slice(text.length/2,text.length/2+120);"
+                    + "const sig=shuba?location.pathname+'|'+sample:u+'|'+t+'|'+b.length+'|'+h.length+'|'+b.slice(-160);"
+                    + "return JSON.stringify({ready:shuba?document.readyState!=='loading':document.readyState==='complete',"
+                    + "challenge,complete:document.readyState==='complete',bodyLength:b.trim().length,htmlLength:h.length,signature:sig,url:u,sample,"
+                    + "hasButton:!!document.getElementById('pb_next')})})()";
                 webView.evaluateJavascript(probeScript, value -> {
                     if (finished[0] || pageId != navigation[0]) return;
                     try {
@@ -179,7 +195,15 @@ public class BrowserFetchPlugin extends Plugin {
                             return;
                         }
                         challengePolls[0] = 0;
-                        if (!probe.optBoolean("ready") || probe.optInt("bodyLength") < 180 || probe.optInt("htmlLength") < 1000) {
+                        String path = advance ? shubaPath(probe.optString("url")) : null;
+                        if (advance && clicked[0] && path != null && path.startsWith(prefix) && !source.equals(path)
+                            && !arrived[0]) {
+                            arrived[0] = true;
+                            handler.removeCallbacks(timeoutTask);
+                            handler.postDelayed(timeoutTask, 15000);
+                        }
+                        if (!probe.optBoolean("ready") || probe.optInt("bodyLength") < (shuba ? 80 : 180)
+                            || probe.optInt("htmlLength") < (shuba ? 300 : 1000)) {
                             stablePolls[0] = 0;
                             lastSignature[0] = "";
                             handler.postDelayed(this, 500);
@@ -197,14 +221,20 @@ public class BrowserFetchPlugin extends Plugin {
                         }
 
                         if (advance) {
-                            String path = shubaPath(webView.getUrl());
                             if (path == null || !path.startsWith(prefix) || (!clicked[0] && !source.equals(path))) {
                                 finishBackgroundPrefetch(call, webView, host, handler, pollTask[0], timeoutTask, finished,
                                     null, "หยุดเพราะหน้าเว็บไม่ตรงกับตอนหรือเรื่องที่เลือก");
                                 return;
                             }
                             if (!clicked[0]) {
+                                if ((!probe.optBoolean("hasButton") || !probe.optBoolean("complete")) && ++buttonPolls[0] < 6) {
+                                    handler.postDelayed(this, 500);
+                                    return;
+                                }
                                 clicked[0] = true;
+                                sourceNavigation[0] = pageId;
+                                handler.removeCallbacks(timeoutTask);
+                                handler.postDelayed(timeoutTask, 18000);
                                 sourceText[0] = probe.optString("sample");
                                 stablePolls[0] = 0;
                                 lastSignature[0] = "";
@@ -223,8 +253,8 @@ public class BrowserFetchPlugin extends Plugin {
                                 return;
                             }
                             // Also support a client-side route change without onPageStarted.
-                            if (source.equals(path) || !path.equals(probe.optString("path").replaceFirst("/$", ""))
-                                || sourceText[0].equals(probe.optString("sample"))) {
+                            if (source.equals(path) || (pageId == sourceNavigation[0]
+                                && sourceText[0].equals(probe.optString("sample")))) {
                                 handler.postDelayed(this, 450);
                                 return;
                             }
@@ -248,7 +278,7 @@ public class BrowserFetchPlugin extends Plugin {
                                 }
                                 if (advance) {
                                     String finalPath = shubaPath(pageUrl);
-                                    if (finalPath == null || !finalPath.startsWith(prefix) || source.equals(finalPath)) {
+                                    if (finalPath == null || !finalPath.equals(path) || !finalPath.startsWith(prefix) || source.equals(finalPath)) {
                                         finishBackgroundPrefetch(call, webView, host, handler, pollTask[0], timeoutTask,
                                             finished, null, "ไม่พบตอนใหม่ในเรื่องนี้");
                                         return;
@@ -276,11 +306,14 @@ public class BrowserFetchPlugin extends Plugin {
             @Override
             public void onPageStarted(WebView view, String url, android.graphics.Bitmap favicon) {
                 super.onPageStarted(view, url, favicon);
+                if (finished[0]) return;
                 navigation[0]++;
                 challengePolls[0] = 0;
                 stablePolls[0] = 0;
                 lastSignature[0] = "";
                 handler.removeCallbacks(pollTask[0]);
+                // Slow ads and images can delay onPageFinished after the chapter is ready.
+                if (shuba) handler.postDelayed(pollTask[0], 600);
             }
 
             @Override
@@ -319,7 +352,7 @@ public class BrowserFetchPlugin extends Plugin {
             }
         });
 
-        handler.postDelayed(timeoutTask, advance ? 24000 : 12000);
+        handler.postDelayed(timeoutTask, shuba ? 18000 : 12000);
         webView.loadUrl(targetUrl);
     }
 
@@ -346,6 +379,9 @@ public class BrowserFetchPlugin extends Plugin {
         webView.destroy();
         call.setKeepAlive(false);
         if ("RATE_LIMITED".equals(error)) call.reject("เว็บไซต์จำกัดการดึงข้อมูล กรุณารอสักครู่แล้วลองใหม่", error);
+        else if ("SOURCE_TIMEOUT".equals(error)) call.reject("โหลดหน้าเริ่มต้นไม่ทัน", error);
+        else if ("NEXT_TIMEOUT".equals(error)) call.reject("กดปุ่มตอนถัดไปแล้วแต่หน้าไม่เปลี่ยน", error);
+        else if ("CONTENT_TIMEOUT".equals(error)) call.reject("เปิดตอนใหม่แล้วแต่เนื้อหายังไม่พร้อม", error);
         else if ("NO_NEXT".equals(error)) call.reject("ไม่พบปุ่มตอนถัดไป", error);
         else if (error != null && error.contains("CAPTCHA")) call.reject(error, "WEBVIEW_REQUIRED");
         else if (error != null) call.reject(error);

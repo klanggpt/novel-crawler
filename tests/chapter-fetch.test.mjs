@@ -100,7 +100,7 @@ test('direct rate limit takes precedence over challenge HTML', async () => {
 test('live WebView probes and captures reject a challenge appearing between polls', () => {
   const java = readFileSync('packages/capacitor-browser-fetch/android/src/main/java/com/blackzecond/novelcrawler/browserfetch/BrowserFetchPlugin.java', 'utf8');
   const check = java.split('String PAGE_CHECK =')[1].split('@PluginMethod')[0].trim().slice(0, -1);
-  const scripts = [...java.matchAll(/String (probeScript|captureScript|script) = (.*PAGE_CHECK.*);/g)];
+  const scripts = [...java.matchAll(/String (probeScript|captureScript|script) = ([^\n]*PAGE_CHECK[\s\S]*?);\n/g)];
   assert.equal(scripts.length, 4);
   const dom = new JSDOM('<body><p>Just a moment, she said.</p></body>', { url });
   const { document, location } = dom.window;
@@ -108,7 +108,7 @@ test('live WebView probes and captures reject a challenge appearing between poll
   document.body.innerText = document.body.textContent;
   for (const expandToc of [true, false]) {
     for (const [, name, expression] of scripts) {
-      const script = vm.runInNewContext(expression, { PAGE_CHECK: vm.runInNewContext(check), expandToc });
+      const script = vm.runInNewContext(expression, { PAGE_CHECK: vm.runInNewContext(check), expandToc, shuba: false });
       const run = () => JSON.parse(vm.runInNewContext(script, { document, location }));
       assert.equal(name === 'probeScript' ? run().challenge : !!run().html, name !== 'probeScript');
       document.body.id = 'challenge-running';
@@ -234,4 +234,60 @@ test('reader stays silent on CAPTCHA while an explicit queue allows one verifica
   const next = await followShubaButton(link(81), 'queue', () => true);
   assert.equal(prompts, 1);
   assert.equal(next.url, link(42));
+});
+
+test('Shuba probe can stabilize while the rest of the page is still loading and changing', () => {
+  const java = readFileSync('packages/capacitor-browser-fetch/android/src/main/java/com/blackzecond/novelcrawler/browserfetch/BrowserFetchPlugin.java', 'utf8');
+  const check = java.split('String PAGE_CHECK =')[1].split('@PluginMethod')[0].trim().slice(0, -1);
+  const expr = java.match(/String probeScript = ([\s\S]*?);\n/)[1];
+  const script = vm.runInNewContext(expr, { PAGE_CHECK: vm.runInNewContext(check), shuba: true });
+  const dom = new JSDOM('<body><article>chapter one</article><button id="pb_next">下一章</button><aside></aside></body>', {url: link(81)});
+  const { document, location, history } = dom.window;
+  Object.defineProperty(document, 'readyState', { value: 'interactive' });
+  Object.defineProperty(document.body, 'innerText', { get: () => document.body.textContent });
+  const probe = () => JSON.parse(vm.runInNewContext(script, { document, location }));
+  const a = probe();
+  assert.ok(a.ready && a.hasButton);
+  document.querySelector('aside').textContent = 'clock changes ' + 'ad'.repeat(200);
+  assert.equal(probe().signature, a.signature);
+  history.pushState({}, '', link(42));
+  assert.equal(probe().sample, a.sample);
+  document.querySelector('article').textContent = 'chapter two';
+  assert.notEqual(probe().sample, a.sample);
+  assert.equal(probe().url, link(42));
+  document.body.id = 'challenge-running';
+  assert.equal(probe().challenge, true);
+  dom.window.close();
+});
+
+test('legacy and phase-specific navigation timeouts can continue after one manual next', async () => {
+  for (const code of [undefined, 'SOURCE_TIMEOUT', 'NEXT_TIMEOUT', 'CONTENT_TIMEOUT']) {
+    let opened = 0;
+    const api = load('lib/chapterFetch.ts', {
+      ...shuba,
+      nextShubaPage: async () => { throw Object.assign(Error(code || 'หมดเวลารอดึงบทถัดไป'), {code}); },
+      fetchWithNativeBrowser: async () => { opened++; return {url: link(42), html: 'next'}; },
+    }, async () => Response.json(ok));
+    await assert.rejects(api.followShubaButton(link(81), 'prefetch', () => true, () => true));
+    await assert.rejects(api.followShubaButton(link(81), 'queue', () => true, () => false));
+    assert.equal(opened, 0);
+    const result = await api.followShubaButton(link(81), 'queue', () => true, () => true);
+    assert.equal(opened, 1);
+    assert.equal(result.url, link(42));
+  }
+});
+test('timeout recovery rejects same chapter or foreign book and does not prompt on rate limits', async () => {
+  let selected = link(81), code = 'NEXT_TIMEOUT', attempts = 0;
+  const api = load('lib/chapterFetch.ts', {
+    ...shuba,
+    nextShubaPage: async () => { throw Object.assign(Error(code), {code}); },
+    fetchWithNativeBrowser: async () => { attempts++; return {url: selected, html: 'text'}; },
+  }, async () => assert.fail('invalid destination was sent for parsing'));
+  const run = () => api.followShubaButton(link(81), 'queue', () => true, () => true);
+  await assert.rejects(run(), /ยังอยู่ตอนเดิม/);
+  selected = 'https://69shuba.tw/read/123/888';
+  await assert.rejects(run(), /เรื่องนี้/);
+  code = 'RATE_LIMITED';
+  await assert.rejects(run(), /RATE_LIMITED/);
+  assert.equal(attempts, 2);
 });

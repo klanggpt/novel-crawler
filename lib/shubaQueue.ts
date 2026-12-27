@@ -7,6 +7,7 @@ export async function runShubaQueue(
   store: NovelStore, id: string, limit: number, current: () => boolean,
   progress: (chapter: NovelChapter, count: number) => void,
   pause: () => Promise<void>,
+  confirmAdvance?: (message: string) => boolean,
 ) {
   const project = await store.getProject(id);
   const book = shubaPage(project?.sourceUrl ?? '')?.book;
@@ -36,7 +37,7 @@ export async function runShubaQueue(
   while (current() && (limit === 0 || count < limit)) {
     await pause();
     if (!current()) return;
-    const clicked = href ? null : await followShubaButton(last.url, 'queue', current);
+    const clicked = href ? null : await followShubaButton(last.url, 'queue', current, confirmAdvance);
     if (!current()) return;
     if (!href && !clicked) return 'ไม่พบปุ่มตอนถัดไปหรือถึงตอนล่าสุดแล้ว';
     const next = nextInBook(last.url, href || clicked!.url);
