@@ -515,6 +515,13 @@ test('parse differentiates JS navigation, explicit next links and a mismatched c
   assert.equal(js.nextButton, true);
   assert.equal(js.nextUrl, null);
   assert.equal(js.title, '第15章');
+  const mobile = await (await parse('<div role="button"><span>下 一 章 »</span></div>')).json();
+  assert.equal(mobile.nextButton, true);
+  assert.equal(mobile.nextUrl, null);
+  const other = await (await parse('<button>下一頁</button><span>下一章精彩預告</span>')).json();
+  assert.equal(other.nextButton, undefined);
+  const mixed = await (await parse('<a id="pb_next" href="javascript:;">下一章</a><span data-cid-url="/read/339477/42">下一章</span>')).json();
+  assert.equal(mixed.nextUrl, 'https://69shuba.tw/read/339477/42');
   const direct = await (await parse('<button id="pb_next" data-href="/read/339477/8734">下一章</button>')).json();
   assert.equal(direct.nextUrl, 'https://69shuba.tw/read/339477/8734');
   assert.equal((await parse('', 'https://69shuba.tw/read/339477/7')).status, 422);

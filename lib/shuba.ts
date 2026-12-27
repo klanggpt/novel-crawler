@@ -37,3 +37,18 @@ export function nextInBook(from: string, destination: string) {
   }
   return target;
 }
+
+// The mobile layout may render a JS-only button instead of an anchor.
+export function shubaNextControls(document: Document): Element[] {
+  const controls = document.querySelectorAll(
+    '#pb_next,a,button,[role="link"],[role="button"],[onclick],[data-href],[data-url],[data-cid-url],input[type=button],span,li,div',
+  );
+  const label = (value: string | null) => /^(?:下一章|下章|下一節|下一节|ตอนถัดไป|nextchapter)$/i
+    .test((value ?? '').replace(/[\s\u200b-\u200d\ufeff›»→▶❯>]+/g, ''));
+  return Array.from(controls).filter(el => {
+    if (el.closest('[disabled],[aria-disabled=true],.disabled,[hidden],[aria-hidden=true],.ch-item,.protected-chapter-link')) return false;
+    if (el.id === 'pb_next' || label(el.getAttribute('aria-label')) || label(el.getAttribute('title'))
+      || label(el.getAttribute('value'))) return true;
+    return (el.textContent?.length ?? 0) < 60 && label(el.textContent);
+  });
+}

@@ -142,21 +142,26 @@ export async function followShubaButton(
     page = await nextShubaPage(from);
   } catch (error) {
     const code = (error as { code?: string })?.code;
-    if (code === 'NO_NEXT') return null;
+    const missing = code === 'NO_NEXT' || code === 'NEXT_HIDDEN' || code === 'NEXT_DISABLED';
+    if (missing && mode === 'prefetch') return null;
     if (code === 'RATE_LIMITED') remember(rateLimits, origin, 60_000);
     if (mode !== 'queue' || !current()) throw error;
     const reason = (error as { message?: string })?.message || '';
     // The first Auto Fetch APK reports only a message. Newer builds identify the phase.
     const timedOut = ['SOURCE_TIMEOUT', 'NEXT_TIMEOUT', 'CONTENT_TIMEOUT'].includes(code ?? '')
       || reason === 'หมดเวลารอดึงบทถัดไป';
-    if (!timedOut && code !== 'WEBVIEW_REQUIRED') throw error;
-    if (timedOut && (!confirmAdvance?.(reason) || !current())) throw error;
+    const manualNext = timedOut || missing;
+    if (!manualNext && code !== 'WEBVIEW_REQUIRED') throw error;
+    if (manualNext && (!confirmAdvance?.(reason || 'ไม่พบปุ่ม 下一章 ในหน้าที่โหลด') || !current())) {
+      if (missing) return null;
+      throw error;
+    }
     const confirmed = await fetchWithNativeBrowser(from);
     if (!confirmed || !current()) throw error;
     const selected = shubaPage(confirmed.url);
     const original = shubaPage(from);
     if (selected?.chapter && selected.chapter === original?.chapter && selected.book === original.book) {
-      if (timedOut) throw new Error('ยังอยู่ตอนเดิม ให้แตะ 下一章 ก่อนกดส่งเนื้อหาบท');
+      if (manualNext) throw new Error('ยังอยู่ตอนเดิม ให้แตะ 下一章 ก่อนกดส่งเนื้อหาบท');
       await parse(from, false, confirmed);
       return followShubaButton(from, 'prefetch', current);
     }

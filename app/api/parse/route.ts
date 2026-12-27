@@ -2,7 +2,7 @@ import { NextRequest, NextResponse } from 'next/server';
 import { parseHTML } from 'linkedom';
 import { Readability } from '@mozilla/readability';
 import { fetchArticleHtml, FetchChallengeError, FetchTransportError, FetchRateLimitError, isChallengePage } from '@/lib/fetchHtml';
-import { shubaPage } from '@/lib/shuba';
+import { shubaPage, shubaNextControls } from '@/lib/shuba';
 import { findNavigationUrls } from '@/lib/sites';
 
 function processNovelContent(rawHtml: string) {
@@ -77,7 +77,7 @@ export async function POST(req: NextRequest) {
       return NextResponse.json({ error: 'หน้าที่เปิดไม่ตรงกับตอนที่ขอ' }, { status: 422 });
     }
     const navUrls = findNavigationUrls(document, pageUrl);
-    const button = source?.chapter ? document.querySelector('#pb_next') : null;
+    const buttons = source?.chapter ? shubaNextControls(document) : [];
     if (source?.chapter) {
       const validLink = (value: string | null) => {
         if (!value || /^[#?]|^javascript:/i.test(value)) return null;
@@ -86,11 +86,13 @@ export async function POST(req: NextRequest) {
           && link.url.startsWith('https://') ? link.url : null;
       };
       navUrls.prevUrl = validLink(navUrls.prevUrl);
-      navUrls.nextUrl = button
-        ? ['href', 'data-href', 'data-url'].map(key => validLink(button.getAttribute(key))).find(Boolean) ?? null
-        : validLink(navUrls.nextUrl);
+      const linked = buttons.flatMap(button =>
+        ['href', 'data-href', 'data-url', 'data-cid-url'].map(key => validLink(button.getAttribute(key)))
+      ).find(Boolean);
+      // A JavaScript placeholder must not hide another working Next control.
+      navUrls.nextUrl = linked ?? (buttons.length ? null : validLink(navUrls.nextUrl));
     }
-    const nextButton = !!button && !navUrls.nextUrl && !button.matches('[disabled],[aria-disabled=true],.disabled');
+    const nextButton = buttons.length > 0 && !navUrls.nextUrl;
     const heading = source?.chapter ? document.querySelector('#nr_title,.chapter-title,h1')?.textContent?.trim() : '';
     const readabilityStartedAt = Date.now();
     const reader = new Readability(document);
