@@ -20,8 +20,8 @@ import {
   loadCloudReadingHistory, saveCloudReadingHistory,
 } from '@/lib/cloudPreferences';
 import DetectedGlossaryModal, { DetectedGlossaryItem } from '@/components/DetectedGlossaryModal';
-import { checkShubaChapter, shubaDirectNext, shubaPage } from '@/lib/shuba';
-import { fetchChapterContent, runOnce, followShubaButton, type Chapter } from '@/lib/chapterFetch';
+import { findShubaNext, shubaDirectNext, shubaPage } from '@/lib/shuba';
+import { FETCH_DELAY_MS, fetchChapterContent, runOnce, followShubaButton, type Chapter } from '@/lib/chapterFetch';
 import { escapeReaderText, restoreCachedReaderContent, extractCopyText, isReaderTargetCurrent, isArticleTargetCurrent, mergeReadingHistory } from '@/lib/readerIntegrity.mjs';
 
 interface ArticleData {
@@ -37,6 +37,18 @@ interface ArticleData {
   chapterId?: string;
   sourceUrl?: string;
   projectId?: string | null;
+}
+
+function savedArticle(project: NovelProject, index: number, cached: NovelChapter): ArticleData {
+  const chapter = project.chapters[index];
+  return {
+    title: chapter.title, chapterId: chapter.id, sourceUrl: chapter.url, projectId: project.id,
+    content: restoreCachedReaderContent(cached.readerContent, cached.originalText),
+    translatedText: cached.translatedText, preProofreadText: cached.preProofreadText,
+    textContent: cached.originalText ?? (cached.readerContent ?? '').replace(/<[^>]*>/g, ' ').trim(),
+    prevUrl: project.chapters[index - 1]?.url ?? null,
+    nextUrl: project.chapters[index + 1]?.url ?? null,
+  };
 }
 
 interface HistoryItem {
@@ -288,6 +300,8 @@ export default function ReaderPage() {
 
   const fetchArticle = async (targetUrl: string, forceRender = false, projectIdOverride?: string | null, chapterIdOverride?: string | null) => {
     if (!targetUrl) return;
+    const openedAt = performance.now();
+    let source = 'web';
     const activeProjectId = projectIdOverride === undefined ? projectId : projectIdOverride;
     const requestedChapterId = chapterIdOverride || null;
     if (typeof window !== 'undefined') setShowTranslation(window.localStorage.getItem(`novel_reader_edition:${activeProjectId ?? 'standalone'}`) === 'translation');
@@ -305,6 +319,16 @@ export default function ReaderPage() {
     setTranslationBusy(false); setEditorBusy(false);
     setLoading(true); setError(''); setUrl(targetUrl); setAutoScroll(false);
     const cacheKey = `${activeProjectId ?? 'standalone'}:${targetUrl}`;
+    const refreshNavigation = (saved: ArticleData) => {
+      if (shubaDirectNext(targetUrl, saved.title)) return;
+      void fetchChapterContent(targetUrl, activeProjectId, 'prefetch', false, isCurrentRequest).then(fresh => {
+        if ((!fresh.nextUrl && !fresh.nextButton) || !isCurrentRequest()) return;
+        const navigation = { nextUrl: fresh.nextUrl, nextButton: fresh.nextButton };
+        chapterCacheRef.current.set(cacheKey, { ...(chapterCacheRef.current.get(cacheKey) ?? saved), ...navigation });
+        setArticle(current => current?.sourceUrl === targetUrl && current.projectId === activeProjectId
+          ? { ...current, ...navigation } : current);
+      }).catch(error => console.info('Final chapter navigation refresh skipped:', error));
+    };
     try {
       const pending = prefetchingRef.current.get(cacheKey);
       if (pending) {
@@ -315,6 +339,7 @@ export default function ReaderPage() {
       if (!forceRender) {
         const inMemoryArticle = chapterCacheRef.current.get(cacheKey);
         if (inMemoryArticle && (!activeProjectId || readerProject?.id === activeProjectId)) {
+          source = 'ram';
           setArticle(inMemoryArticle);
           setTranslationError('');
           const memoryChapter = readerProject?.chapters.find((item) => item.url === targetUrl);
@@ -329,12 +354,16 @@ export default function ReaderPage() {
           }
           if (!activeProjectId) setReaderProject(null);
           if (activeProjectId && cachedChapterId) {
-            void getStore().updateProject(activeProjectId, { lastReadChapterId: cachedChapterId })
+            void getStore().updateProject(activeProjectId, { lastReadChapterId: cachedChapterId }, { skipReload: true })
               .catch((progressError) => console.warn('Could not update last-read progress:', progressError));
           }
           if (!(activeProjectId && !cachedChapterId)) {
             setProjectId(activeProjectId);
             syncReaderUrl(targetUrl, activeProjectId, cachedChapterId);
+            if (activeProjectId && readerProject?.chapters.at(-1)?.url === targetUrl
+              && !inMemoryArticle.nextUrl && !inMemoryArticle.nextButton) {
+              refreshNavigation(inMemoryArticle);
+            }
             saveToHistory(targetUrl, inMemoryArticle.title, activeProjectId);
             window.scrollTo({ top: 0, behavior: 'smooth' });
             return;
@@ -363,6 +392,7 @@ export default function ReaderPage() {
           if (cached && (cached.url !== targetUrl || cached.status === 'pending')) cached = null;
 
           if (cached && (cached.readerContent !== undefined || cached.originalText !== undefined)) {
+            source = 'storage';
             const cachedHtml = restoreCachedReaderContent(cached.readerContent, cached.originalText);
             const cachedArticle: ArticleData = {
               title: cached.title,
@@ -384,7 +414,7 @@ export default function ReaderPage() {
             setArticle(cachedArticle);
             syncReaderUrl(targetUrl, activeProjectId, cached.id);
             saveToHistory(targetUrl, cachedArticle.title, activeProjectId);
-            void getStore().updateProject(activeProjectId, { lastReadChapterId: cached.id })
+            void getStore().updateProject(activeProjectId, { lastReadChapterId: cached.id }, { skipReload: true })
               .catch((progressError) => console.warn('Could not update last-read progress:', progressError));
 
             // Populate TOC navigation, glossary and replacements after the text is
@@ -411,14 +441,7 @@ export default function ReaderPage() {
                   chapterCacheRef.current.set(cacheKey, updated);
                   return updated;
                 });
-                if (index === projectSnapshot.chapters.length - 1 && !shubaDirectNext(targetUrl, savedChapter.title)) {
-                  void fetchChapterContent(targetUrl, activeProjectId, 'prefetch', false, isCurrentRequest).then((fresh) => {
-                    if ((!fresh?.nextUrl && !fresh?.nextButton) || !isCurrentRequest()) return;
-                    const refreshed = { ...(chapterCacheRef.current.get(cacheKey) ?? cachedArticle), nextUrl: fresh.nextUrl, nextButton: fresh.nextButton };
-                    chapterCacheRef.current.set(cacheKey, refreshed);
-                    setArticle((current) => current?.sourceUrl === targetUrl ? { ...current, nextUrl: fresh.nextUrl, nextButton: fresh.nextButton } : current);
-                  }).catch((refreshError) => console.info('Final chapter navigation refresh skipped:', refreshError));
-                }
+                if (index === projectSnapshot.chapters.length - 1) refreshNavigation(cachedArticle);
               }
             }).catch((projectError) => console.warn('Could not load Reader project metadata:', projectError));
             window.scrollTo({ top: 0, behavior: 'smooth' });
@@ -442,17 +465,11 @@ export default function ReaderPage() {
         if (!isCurrentRequest()) return;
       }
       if (!forceRender && activeProjectId && project && chapter && chapter.status !== 'pending') {
-        if (cached && (cached.readerContent !== undefined || cached.originalText !== undefined)) {
-          const index = project.chapters.findIndex((item) => item.url === targetUrl);
-          const cachedHtml = restoreCachedReaderContent(cached.readerContent, cached.originalText);
-          const cachedArticle: ArticleData = {
-            title: chapter.title, chapterId: chapter.id, sourceUrl: targetUrl, projectId: activeProjectId, content: cachedHtml,
-            translatedText: cached.translatedText,
-            preProofreadText: cached.preProofreadText,
-            textContent: cached.originalText ?? (cached.readerContent ?? '').replace(/<[^>]*>/g, ' ').trim(),
-            prevUrl: index > 0 ? project.chapters[index - 1].url : null,
-            nextUrl: index >= 0 && index < project.chapters.length - 1 ? project.chapters[index + 1].url : null,
-          };
+        if (cached && cached.url === targetUrl && chapter.url === targetUrl && cached.id === chapter.id
+          && (cached.readerContent !== undefined || cached.originalText !== undefined)) {
+          const index = project.chapters.indexOf(chapter);
+          source = 'storage';
+          const cachedArticle = savedArticle(project, index, cached);
           chapterCacheRef.current.set(cacheKey, cachedArticle);
           setProjectId(activeProjectId);
           setReaderProject(project);
@@ -462,16 +479,8 @@ export default function ReaderPage() {
           setArticle(cachedArticle);
           syncReaderUrl(targetUrl, activeProjectId, chapter.id);
           saveToHistory(targetUrl, cachedArticle.title, activeProjectId);
-          void getStore().updateProject(activeProjectId, { lastReadChapterId: chapter.id }).catch((progressError) => console.warn('Could not update last-read progress:', progressError));
-          if (index === project.chapters.length - 1 && !shubaDirectNext(targetUrl, chapter.title)) {
-            // Recheck a cached final chapter in the background for newly published next chapters.
-            void fetchChapterContent(targetUrl, activeProjectId, 'prefetch', false, isCurrentRequest).then((fresh) => {
-                if ((!fresh?.nextUrl && !fresh?.nextButton) || !isCurrentRequest()) return;
-                const refreshed = { ...(chapterCacheRef.current.get(cacheKey) ?? cachedArticle), nextUrl: fresh.nextUrl, nextButton: fresh.nextButton };
-                chapterCacheRef.current.set(cacheKey, refreshed);
-                if (isCurrentRequest()) setArticle((current) => current?.chapterId === chapter.id ? refreshed : current);
-              }).catch((refreshError) => console.info('Final chapter navigation refresh skipped:', refreshError));
-          }
+          void getStore().updateProject(activeProjectId, { lastReadChapterId: chapter.id }, { skipReload: true }).catch((progressError) => console.warn('Could not update last-read progress:', progressError));
+          if (index === project.chapters.length - 1) refreshNavigation(cachedArticle);
           window.scrollTo({ top: 0, behavior: 'smooth' }); return;
         }
       }
@@ -565,7 +574,7 @@ export default function ReaderPage() {
                 savedChapter,
               ].sort((a, b) => a.order - b.order),
             } : current);
-            await getStore().updateProject(activeProjectId, { lastReadChapterId: savedChapter.id });
+            await getStore().updateProject(activeProjectId, { lastReadChapterId: savedChapter.id }, { skipReload: true });
 
             // In auto mode, detect glossary entries for chapters fetched directly in Reader too.
             if ((project!.glossaryDetection?.characters || project!.glossaryDetection?.terms) && hasAiKey() && data.textContent) {
@@ -620,7 +629,10 @@ export default function ReaderPage() {
         }
       }
     } finally {
-      if (isCurrentRequest()) setLoading(false);
+      if (isCurrentRequest()) {
+        console.info('[ReaderOpenTiming]', { source, readyMs: Math.round(performance.now() - openedAt) });
+        setLoading(false);
+      }
     }
   };
 
@@ -643,7 +655,15 @@ export default function ReaderPage() {
           if (!project) return;
         }
         let chapter = project?.chapters.find((item) => item.url === targetUrl) ?? null;
-        if (chapter && chapter.status !== 'pending') return;
+        if (project && activeProjectId && chapter && chapter.status !== 'pending') {
+          // Warm saved chapters from Storage only. Never fetch or write on a cache miss.
+          const cached = await getStore().getChapterContent(activeProjectId, chapter.id);
+          if (activeProjectIdRef.current !== activeProjectId || chapterCacheRef.current.has(cacheKey)
+            || !cached || cached.id !== chapter.id || cached.url !== targetUrl || cached.status === 'pending'
+            || !(cached.readerContent || cached.originalText)) return;
+          chapterCacheRef.current.set(cacheKey, savedArticle(project, project.chapters.indexOf(chapter), cached));
+          return;
+        }
         const data = supplied ?? await fetchChapterContent(targetUrl, activeProjectId, 'prefetch');
 
         if (activeProjectId && project && !chapter) {
@@ -722,7 +742,7 @@ export default function ReaderPage() {
     const previous = article.sourceUrl;
     const last = readerProject.chapters[readerProject.chapters.length - 1];
     if (last?.url !== previous || last.status === 'pending' || !shubaPage(previous)?.chapter) return;
-    const direct = shubaDirectNext(previous, last.title);
+    const direct = shubaDirectNext(previous, last.title, readerProject.chapters);
     if (!direct && !article.nextButton) return;
     const request = readerRequestRef.current;
     let live = true;
@@ -732,10 +752,11 @@ export default function ReaderPage() {
     const job = runOnce(prefetchingRef.current, 'button:' + key, async () => {
       if (!current()) return;
       const next = direct
-        ? { url: direct.url, data: await fetchChapterContent(direct.url, projectId, 'prefetch', false, current) }
+        ? await findShubaNext(direct, article, new Set(readerProject.chapters.map(c => shubaPage(c.url)?.chapter)),
+          current, () => new Promise(resolve => setTimeout(resolve, FETCH_DELAY_MS)),
+          target => fetchChapterContent(target, projectId, 'prefetch', false, current, true))
         : await followShubaButton(previous, 'prefetch', current);
       if (!next || !current() || next.data.textContent.trim() === article.textContent.trim()) return;
-      if (direct) checkShubaChapter(direct.number, next.data.title);
       const chapter = shubaPage(next.url)?.chapter;
       if (readerProject.chapters.some(c => shubaPage(c.url)?.chapter === chapter)) return;
       const cached = chapterCacheRef.current.get(key) ?? article;
@@ -758,6 +779,12 @@ export default function ReaderPage() {
     const articleProjectId = article.projectId ?? null;
     const matchingProject = readerProject?.id === articleProjectId ? readerProject : null;
     void prefetchNextChapter(article.nextUrl, articleProjectId, matchingProject, article.sourceUrl);
+    if (!matchingProject) return;
+    const index = matchingProject.chapters.findIndex(item => item.url === article.nextUrl);
+    const second = matchingProject.chapters[index + 1];
+    if (index >= 0 && matchingProject.chapters[index].status !== 'pending' && second && second.status !== 'pending') {
+      void prefetchNextChapter(second.url, articleProjectId, matchingProject, article.nextUrl);
+    }
   }, [loading, article?.nextUrl, article?.sourceUrl, article?.projectId, projectId, readerProject, url]);
 
   const handleTranslate = async () => {

@@ -347,32 +347,39 @@ test('existing APK can resume an explicit queue after NO_NEXT, while silent pref
   }
 });
 
-test('book 339477 uses the normal stride only for matching chapter headings and IDs', () => {
-  for (const [no, id] of [[1, 1635064], [50, 1635260], [54, 1635276], [55, 1635280], [56, 1635284]]) {
-    assert.deepEqual(shuba.shubaDirectNext(link(id) + '?x=1#top', '第 ' + no + ' 章 title'),
-      { number: no + 1, url: link(id + 4) });
-  }
-  assert.equal(shuba.shubaDirectNext(link(1635276), '第５４章').url, link(1635280));
+// Observed suffixes for chapters 50–94, including the changes at 60, 69, 80 and 86.
+const observed = [
+  260,264,268,272,276,280,284,288,292,296,299,304,308,312,316,320,324,328,332,335,
+  339,343,348,351,356,360,364,368,372,376,381,385,388,392,396,400,405,408,411,414,
+  417,420,423,426,429,
+].map(id => link(1635000 + id));
+const miss = () => Object.assign(Error('not found'), { code: 'CHAPTER_MISS' });
+
+test('only numbered HTTPS chapters of book 339477 get relative candidates', () => {
+  assert.deepEqual(shuba.shubaDirectNext(link(1635299) + '?x=1#top', '第 ６０ 章 title'),
+    { number: 61, urls: [1635303, 1635302, 1635304].map(link) });
   for (const [from, title] of [
-    [link(1635276), '第51章'], [link(1635275), '第54章'], [link(1635276), '番外'],
+    [link(1635276), '番外'], [link(0), '第54章'], [link(Number.MAX_SAFE_INTEGER), '第54章'],
+    [link(1635276).replace('https:', 'http:'), '第54章'],
     [link(1635276).replace('339477', '339478'), '第54章'],
     [link(1635276).replace('69shuba.tw', 'other.org'), '第54章'],
   ]) assert.equal(shuba.shubaDirectNext(from, title), null);
 });
 
-test('book 339477 resolves the 59–63 chapter IDs independently of previous deltas', () => {
-  for (const [chapter, from, to] of [
-    [59, 1635296, 1635299],
-    [60, 1635299, 1635304],
-    [61, 1635304, 1635308],
-    [62, 1635308, 1635312],
-  ]) {
-    assert.deepEqual(shuba.shubaDirectNext(link(from), '第' + chapter + '章'),
-      { url: link(to), number: chapter + 1 });
-  }
-  assert.equal(shuba.shubaDirectNext(link(1635300), '第60章'), null);
-  assert.equal(shuba.shubaDirectNext(link(1635299), '第59章'), null);
-  assert.equal(shuba.shubaDirectNext(link(1635299).replace('339477', '339478'), '第60章'), null);
+test('all 44 observed steps fit, and two consecutive +3 steps change priority', () => {
+  const history = [];
+  let first = 0;
+  observed.forEach((url, index) => {
+    const title = '第' + (index + 50) + '章';
+    history.push({ url, title });
+    const plan = shuba.shubaDirectNext(url, title, history);
+    if (index === 44) return assert.deepEqual(plan.urls, [1635432, 1635433, 1635434].map(link));
+    assert.ok(plan.urls.includes(observed[index + 1]));
+    if (plan.urls[0] === observed[index + 1]) first++;
+  });
+  assert.equal(first, 33);
+  history.at(-2).title = '第90章';
+  assert.equal(shuba.shubaDirectNext(observed.at(-1), '第94章', history).urls[0], link(1635433));
 });
 
 function directQueueFixture({ titleFor = n => '第' + n + '章', sameBody = false, stopAt, href } = {}) {
@@ -397,8 +404,8 @@ function directQueueFixture({ titleFor = n => '第' + n + '章', sameBody = fals
       assert.equal(mode, 'queue');
       assert.equal(id, 'p');
       calls.push(url);
-      assert.notEqual(url, link(1635300), 'chapter 60 does not have the regular ID');
-      const n = url === link(1635299) ? 60 : (Number(shuba.shubaPage(url).chapter) - 1635064) / 4 + 1;
+      if (!observed.includes(url) && url !== href) throw miss();
+      const n = url === href ? 56 : observed.indexOf(url) + 50;
       if (n === stopAt) active = false;
       return { title: titleFor(n), content: '<p>' + (sameBody ? 54 : n) + '</p>', textContent: String(n),
         nextButton: true, nextUrl: href ?? null };
@@ -411,9 +418,9 @@ function directQueueFixture({ titleFor = n => '第' + n + '章', sameBody = fals
 test('resume from 54 and save ten new chapters without a click or reloading the seed', async () => {
   const q = directQueueFixture();
   await q.run(10);
-  assert.equal(q.calls.length, 10);
+  assert.equal(q.calls.length, 13);
   assert.deepEqual(q.calls.slice(0, 3), [1635280, 1635284, 1635288].map(link));
-  assert.deepEqual(q.calls.slice(4, 9), [1635296, 1635299, 1635304, 1635308, 1635312].map(link));
+  assert.deepEqual(q.calls.slice(4, 12), [296,300,299,303,302,304,308,312].map(n => link(1635000+n)));
   assert.equal(q.rows[5].status, 'translated');
   assert.equal(q.rows.length, 16);
   assert.equal(q.rows.at(-1).title, '第64章');
@@ -425,7 +432,7 @@ test('a guessed URL never writes wrong, unnumbered, repeated or cancelled conten
     const q = directQueueFixture({ titleFor: () => bad });
     await assert.rejects(q.run(10), /ต้องการตอนที่ 55/);
     assert.equal(q.rows.length, 6);
-    assert.deepEqual(q.calls, [link(1635280)]);
+    assert.deepEqual(q.calls, [1635280,1635279,1635281].map(link));
   }
   const dup = directQueueFixture({ sameBody: true });
   await assert.rejects(dup.run(10), /เนื้อหาซ้ำ/);
@@ -446,9 +453,62 @@ test('resume at chapter 60 from cache and reject a mismatched title before savin
   await q.run(6);
   assert.equal(q.rows.at(-1).url, link(1635299));
   await q.run(3);
-  assert.deepEqual(q.calls.slice(6), [1635304, 1635308, 1635312].map(link));
+  assert.deepEqual(q.calls.slice(7), [1635303, 1635302, 1635304, 1635308, 1635312].map(link));
   const mismatch = directQueueFixture({ titleFor: n => '第' + (n === 60 ? 61 : n) + '章' });
   await assert.rejects(mismatch.run(10), /ต้องการตอนที่ 60/);
   assert.equal(mismatch.rows.at(-1).url, link(1635296));
-  assert.equal(mismatch.calls.at(-1), link(1635299));
+  assert.deepEqual(mismatch.calls.slice(-3), [1635300, 1635299, 1635301].map(link));
+});
+
+test('the queue learns +3 during a run and persists only matched pages across restarts', async () => {
+  const q = directQueueFixture();
+  await q.run(35);
+  assert.equal(q.rows.at(-1).title, '第89章');
+  assert.equal(q.calls.at(-1), observed[39]);
+  const calls = q.calls.length;
+  await q.run(5);
+  assert.deepEqual(q.calls.slice(calls), observed.slice(-5));
+  assert.deepEqual(q.rows.slice(1).map(row => row.url), observed);
+});
+
+test('wrong heading, then duplicate text, then the requested chapter, with pacing', async () => {
+  const plan = shuba.shubaDirectNext(link(1635299), '第60章');
+  const events = [];
+  const result = await shuba.findShubaNext(plan, ok, new Set(), () => true, async () => events.push('wait'),
+    async url => {
+      events.push(url);
+      return { ...ok, title: url === plan.urls[0] ? '第62章' : '第61章',
+        ...(url === plan.urls[2] ? { content: 'new', textContent: 'new' } : {}) };
+    });
+  assert.equal(result.url, plan.urls[2]);
+  assert.deepEqual(events, [plan.urls[0], 'wait', plan.urls[1], 'wait', plan.urls[2]]);
+});
+
+test('a cancelled retry, a CAPTCHA, rate limit or transport failure never advances to another candidate', async () => {
+  const plan = shuba.shubaDirectNext(link(1635429), '第94章');
+  for (const code of ['WEBVIEW_REQUIRED', 'RATE_LIMITED', 'NETWORK']) {
+    let count = 0;
+    await assert.rejects(shuba.findShubaNext(plan, ok, new Set(), () => true, async () => {},
+      async () => { count++; throw Object.assign(Error(code), { code }); }), { code });
+    assert.equal(count, 1);
+  }
+  let active = true, reads = 0;
+  assert.equal(await shuba.findShubaNext(plan, ok, new Set(), () => active, async () => { active = false; },
+    async () => { reads++; throw miss(); }), null);
+  assert.equal(reads, 1);
+});
+
+test('missing hidden pages retry silently, while verification pauses and rate limits are respected', async () => {
+  for (const code of ['SOURCE_TIMEOUT', 'WEBVIEW_REQUIRED', 'RATE_LIMITED']) {
+    const f = setup({ native: true, hiddenError: Object.assign(Error(code), { code }) });
+    await assert.rejects(f.fetchChapterContent(link(100), 'p', 'prefetch', false, () => true, true),
+      { code: code === 'SOURCE_TIMEOUT' ? 'CHAPTER_MISS' : code });
+    assert.deepEqual(f.calls, ['hidden']);
+  }
+  const api = load('lib/chapterFetch.ts', {
+    prefersNativeBrowser: () => true, prefetchWithNativeBrowser: async () => page,
+    fetchWithNativeBrowser: () => assert.fail('manual browser on a missing page'),
+  }, async () => Response.json({ error: 'no chapter' }, { status: 422 }));
+  await assert.rejects(api.fetchChapterContent(link(100), 'p', 'queue', false, () => true, true),
+    { code: 'CHAPTER_MISS' });
 });

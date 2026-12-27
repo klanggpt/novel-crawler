@@ -1,3 +1,5 @@
+import type { Chapter } from './chapterFetch';
+
 // Only accept actual book and chapter URLs. Chapter numbers in the UI are not URL IDs.
 export function shubaPage(value: string, base?: string) {
   try {
@@ -60,26 +62,67 @@ export function shubaChapterNumber(title: string): number | null {
   return Number.isSafeInteger(value) && value > 0 ? value : null;
 }
 
-// Temporary rule for book 339477. Chapter 60 is one ID below the normal
-// sequence. Compute both endpoints independently so 61 returns to 1635304.
-function chapterId339477(chapter: number) {
-  return chapter === 60 ? 1635299 : 1635064 + 4 * (chapter - 1);
-}
-
-export function shubaDirectNext(from: string, title: string) {
+// Derive the stride from consecutive chapter headings, never from shelf order alone.
+type SavedPage = { url: string; title: string };
+export function shubaDirectNext(from: string, title: string, history: SavedPage[] = []) {
   const page = shubaPage(from);
-  if (page?.book !== '339477' || !page.chapter || !page.url.startsWith('https://')) return null;
   const chapter = shubaChapterNumber(title);
-  if (!chapter || page.chapter !== String(chapterId339477(chapter))) return null;
-  const nextId = chapterId339477(chapter + 1);
-  if (!Number.isSafeInteger(nextId)) return null;
-  return { url: new URL('/read/339477/' + nextId, page.url).href, number: chapter + 1 };
+  if (page?.book !== '339477' || !page.chapter || !page.url.startsWith('https://') || !chapter) return null;
+  const id = Number(page.chapter);
+  if (id <= 0 || !Number.isSafeInteger(id + 5) || !Number.isSafeInteger(chapter + 1)) return null;
+  const tail = history.slice(-3);
+  const steadyThree = tail.length === 3 && tail.every((item, i) => {
+    const saved = shubaPage(item.url);
+    return saved?.book === page.book && Number(saved.chapter) === id - (2 - i) * 3
+      && shubaChapterNumber(item.title) === chapter - (2 - i);
+  });
+  const strides = steadyThree ? [3, 4, 5] : [4, 3, 5];
+  return {
+    number: chapter + 1,
+    urls: strides.map(step => new URL('/read/339477/' + (id + step), page.url).href),
+  };
 }
 
-export function checkShubaChapter(expected: number, title: string) {
-  const found = shubaChapterNumber(title);
-  if (found !== expected) {
-    const message = found ? 'เว็บเปิดตอนที่ ' + found : 'อ่านเลขตอนจากชื่อบทไม่ได้';
-    throw new Error('หยุดก่อนบันทึก · ต้องการตอนที่ ' + expected + ' แต่' + message + ' กรุณาตรวจสอบสารบัญ');
+export function sameShubaContent(previous: Pick<Chapter, 'textContent' | 'content'>, next: Chapter) {
+  const normalize = (s: string) => s.replace(/\s+/g, '');
+  if (previous.textContent.trim()) return normalize(previous.textContent) === normalize(next.textContent);
+  return !!previous.content.trim() && normalize(previous.content) === normalize(next.content);
+}
+
+// A probe may miss, but a challenge, rate limit or transport error ends the search.
+export async function findShubaNext(
+  plan: NonNullable<ReturnType<typeof shubaDirectNext>>,
+  previous: Pick<Chapter, 'textContent' | 'content'>, known: Set<string | undefined | null>,
+  current: () => boolean, pause: () => Promise<void>, read: (url: string) => Promise<Chapter>,
+) {
+  let attempts = 0;
+  let reason = 'ไม่พบหน้าตอนที่ตรงกัน';
+  for (const url of plan.urls) {
+    if (!current()) return null;
+    if (known.has(shubaPage(url)?.chapter)) continue;
+    if (attempts++) await pause();
+    if (!current()) return null;
+    const started = performance.now();
+    let data: Chapter;
+    try {
+      data = await read(url);
+    } catch (error) {
+      if ((error as { code?: string })?.code === 'CHAPTER_MISS') continue;
+      throw error;
+    } finally {
+      console.info('[ShubaProbe]', { attempt: attempts, elapsedMs: Math.round(performance.now() - started) });
+    }
+    if (!current()) return null;
+    const found = shubaChapterNumber(data.title);
+    if (found !== plan.number) {
+      reason = found ? 'เว็บเปิดตอนที่ ' + found : 'อ่านเลขตอนจากชื่อบทไม่ได้';
+      continue;
+    }
+    if (sameShubaContent(previous, data)) {
+      reason = 'เนื้อหาซ้ำกับตอนก่อนหน้า';
+      continue;
+    }
+    return { url, data };
   }
+  throw new Error('หยุดก่อนบันทึก · ต้องการตอนที่ ' + plan.number + ' แต่' + reason + ' กรุณาตรวจสอบสารบัญ');
 }

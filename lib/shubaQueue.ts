@@ -1,5 +1,5 @@
 import { fetchChapterContent, followShubaButton, type Chapter } from './chapterFetch';
-import { checkShubaChapter, nextInBook, shubaDirectNext, shubaPage } from './shuba';
+import { findShubaNext, sameShubaContent, nextInBook, shubaDirectNext, shubaPage } from './shuba';
 import type { NovelChapter, NovelStore } from './storage';
 
 // Resume from the last stored chapter, including a pending row left by a failed write.
@@ -38,33 +38,44 @@ export async function runShubaQueue(
     last = await save(last, anchor);
     if (current()) progress(last, 0);
   }
+  const history = chapters.slice(-3).map(({ url, title }) => ({ url, title }));
+  history[history.length - 1].title = anchor.title;
   let previous = anchor;
   while (current() && (limit === 0 || count < limit)) {
+    const started = performance.now();
     await pause();
     if (!current()) return;
-    const direct = previous.nextUrl ? null : shubaDirectNext(last.url, previous.title);
-    const href = previous.nextUrl ?? direct?.url;
-    const clicked = href ? null : await followShubaButton(last.url, 'queue', current, confirmAdvance);
+    const afterPause = performance.now();
+    const href = previous.nextUrl;
+    const plan = href ? null : shubaDirectNext(last.url, previous.title, history);
+    const resolved = href ? null : plan
+      ? await findShubaNext(plan, previous, known, current, pause,
+          url => fetchChapterContent(url, id, 'queue', false, current, true))
+      : await followShubaButton(last.url, 'queue', current, confirmAdvance);
     if (!current()) return;
-    if (!href && !clicked) return 'หยุดเพราะยังเปิดตอนถัดไปไม่ได้';
-    const next = nextInBook(last.url, href || clicked!.url);
+    if (!href && !resolved) return 'หยุดเพราะยังเปิดตอนถัดไปไม่ได้';
+    const next = nextInBook(last.url, href || resolved!.url);
     if (known.has(next.chapter)) return 'พบตอนที่อยู่ในโปรเจกต์แล้ว จึงหยุดเพื่อป้องกันการวนซ้ำ';
-    const data = clicked?.data ?? await fetchChapterContent(next.url, id, 'queue', false, current);
+    const data = resolved?.data ?? await fetchChapterContent(next.url, id, 'queue', false, current);
     if (!current()) return;
-    if (direct) checkShubaChapter(direct.number, data.title);
-    const duplicate = previous.textContent.trim()
-      ? data.textContent.trim() === previous.textContent.trim()
-      : data.content.trim() === previous.content.trim();
-    if (duplicate) {
-      throw new Error('เนื้อหาซ้ำกับตอนก่อนหน้า จึงหยุดตรวจสอบ');
-    }
+    if (sameShubaContent(previous, data)) throw new Error('เนื้อหาซ้ำกับตอนก่อนหน้า จึงหยุดตรวจสอบ');
+    const fetched = performance.now();
     const ch = await store.ensureChapter(id, {
       url: next.url, title: data.title || 'ตอน ' + next.chapter, order: last.order + 1,
     });
     if (!ch) throw new Error('เพิ่มตอนใหม่ไม่สำเร็จ');
     if (!current()) return;
     if (ch.status !== 'pending') return 'ตอนนี้ถูกบันทึกแล้ว';
+    const ensured = performance.now();
     last = await save(ch, data);
+    history.push({ url: last.url, title: last.title });
+    if (history.length > 3) history.shift();
+    const saved = performance.now();
+    console.info('[ShubaQueueTiming]', {
+      route: href ? 'link' : plan ? 'probe' : 'button', pauseMs: Math.round(afterPause - started),
+      fetchMs: Math.round(fetched - afterPause), ensureMs: Math.round(ensured - fetched),
+      saveMs: Math.round(saved - ensured), totalMs: Math.round(saved - started),
+    });
     if (!current()) return;
     known.add(next.chapter);
     progress(last, ++count);
