@@ -105,9 +105,43 @@ public class BrowserFetchPlugin extends Plugin {
     private static final String SHUBA_NEXT =
         "(()=>{" + PAGE_CHECK
         + "if(challenge||document.readyState==='loading')return 'blocked';"
-        + "const btn=document.getElementById('pb_next');"
-        + "if(!btn||btn.matches('[disabled],[aria-disabled=true],.disabled')||!btn.getClientRects().length)return 'end';"
-        + "btn.click();return 'clicked'})()";
+        + "const label=v=>/^(?:下一章|下章|下一節|下一节|ตอนถัดไป|nextchapter)$/i.test((v||'').replace(/[\\s\\u200b-\\u200d\\ufeff›»→▶❯>]+/g,''));"
+        + "const controls='a,button,[role=button],[role=link],[onclick],input[type=button]';"
+        + "const selector='#pb_next,'+controls+',span,li,div';"
+        + "let hidden=false,disabled=false;"
+        + "const matches=[];"
+        + "for(const el of Array.from(document.querySelectorAll(selector)).reverse()){"
+        + "  if(el.closest('.ch-item,.protected-chapter-link,[contenteditable=true]'))continue;"
+        + "  const named=label(el.getAttribute('aria-label'))||label(el.getAttribute('title'))||label(el.getAttribute('value'));"
+        + "  const text=el.textContent||'';"
+        + "  if(el.id!=='pb_next'&&!named&&(text.length>60||!label(text)))continue;"
+        + "  const btn=el.closest(controls)||el;"
+        + "  if(btn.matches('button:not([type=button]),input[type=submit]')&&btn.closest('form'))continue;"
+        + "  if(btn.closest('[disabled],[aria-disabled=true],.disabled')){disabled=true;continue;}"
+        + "  if(btn.closest('[hidden],[aria-hidden=true],[inert]')||!btn.getClientRects().length||document.defaultView.getComputedStyle(btn).visibility==='hidden'){hidden=true;continue;}"
+        + "  if(btn.matches('a[href]')){"
+        + "    const href=btn.getAttribute('href').trim();"
+        + "    if(href&&!href.startsWith('#')&&!/^javascript:/i.test(href)){"
+        + "      try{"
+        + "        const dest=new URL(href,location.href);"
+        + "        const parts=dest.pathname.split('/');"
+        + "        if(dest.origin!==location.origin||parts[1]!=='read'||parts[2]!==location.pathname.split('/')[2]||!/^\\d+$/.test(parts[3]))continue;"
+        + "      }catch{continue;}"
+        + "    }"
+        + "  }"
+        + "  const rank=(btn.matches(controls)?4:0)+(btn.id==='pb_next'?2:0)+(named||label(text)?1:0);"
+        + "  matches.push({btn,rank});"
+        + "}"
+        + "if(!matches.length){"
+        + "  const root=document.scrollingElement||document.documentElement;"
+        + "  root.scrollTop=root.scrollHeight;"
+        + "  return hidden?'hidden':disabled?'disabled':'missing';"
+        + "}"
+        + "const btn=matches.sort((a,b)=>b.rank-a.rank)[0].btn;"
+        + "btn.scrollIntoView?.({block:'center',behavior:'instant'});"
+        + "btn.click();"
+        + "return 'clicked';"
+        + "})()";
 
     private void startBackgroundPrefetch(PluginCall call, String targetUrl, boolean advance) {
         final String source = advance ? shubaPath(targetUrl) : null;
@@ -118,6 +152,7 @@ public class BrowserFetchPlugin extends Plugin {
         final int[] sourceNavigation = { -1 };
         final boolean[] arrived = { false };
         final int[] buttonPolls = { 0 };
+        final int[] nextAttempts = { 0 };
         View content = getActivity().findViewById(android.R.id.content);
         if (!(content instanceof ViewGroup)) {
             call.setKeepAlive(false);
@@ -227,22 +262,34 @@ public class BrowserFetchPlugin extends Plugin {
                                 return;
                             }
                             if (!clicked[0]) {
-                                if ((!probe.optBoolean("hasButton") || !probe.optBoolean("complete")) && ++buttonPolls[0] < 6) {
+                                if (!probe.optBoolean("complete") && ++buttonPolls[0] < 6) {
                                     handler.postDelayed(this, 500);
                                     return;
                                 }
                                 clicked[0] = true;
                                 sourceNavigation[0] = pageId;
-                                handler.removeCallbacks(timeoutTask);
-                                handler.postDelayed(timeoutTask, 18000);
+                                if (nextAttempts[0]++ == 0) {
+                                    handler.removeCallbacks(timeoutTask);
+                                    handler.postDelayed(timeoutTask, 18000);
+                                }
                                 sourceText[0] = probe.optString("sample");
                                 stablePolls[0] = 0;
                                 lastSignature[0] = "";
                                 webView.evaluateJavascript(SHUBA_NEXT, outcome -> {
                                     if (finished[0] || pageId != navigation[0]) return;
-                                    if ("\"end\"".equals(outcome)) {
+                                    if ("\"missing\"".equals(outcome) || "\"hidden\"".equals(outcome)
+                                        || "\"disabled\"".equals(outcome)) {
+                                        // Allow lazy footer controls to mount after scrolling. Never repeat a click.
+                                        if (nextAttempts[0] < 5) {
+                                            clicked[0] = false;
+                                            handler.removeCallbacks(pollTask[0]);
+                                            handler.postDelayed(pollTask[0], 600);
+                                            return;
+                                        }
+                                        String reason = "\"hidden\"".equals(outcome) ? "NEXT_HIDDEN"
+                                            : "\"disabled\"".equals(outcome) ? "NEXT_DISABLED" : "NO_NEXT";
                                         finishBackgroundPrefetch(call, webView, host, handler, pollTask[0], timeoutTask,
-                                            finished, null, "NO_NEXT");
+                                            finished, null, reason);
                                     } else if ("\"blocked\"".equals(outcome)) {
                                         finishBackgroundPrefetch(call, webView, host, handler, pollTask[0], timeoutTask,
                                             finished, null, "เว็บไซต์ยังต้องยืนยัน CAPTCHA");
@@ -382,6 +429,8 @@ public class BrowserFetchPlugin extends Plugin {
         else if ("SOURCE_TIMEOUT".equals(error)) call.reject("โหลดหน้าเริ่มต้นไม่ทัน", error);
         else if ("NEXT_TIMEOUT".equals(error)) call.reject("กดปุ่มตอนถัดไปแล้วแต่หน้าไม่เปลี่ยน", error);
         else if ("CONTENT_TIMEOUT".equals(error)) call.reject("เปิดตอนใหม่แล้วแต่เนื้อหายังไม่พร้อม", error);
+        else if ("NEXT_HIDDEN".equals(error)) call.reject("พบปุ่ม 下一章 แต่ปุ่มถูกซ่อน", error);
+        else if ("NEXT_DISABLED".equals(error)) call.reject("ปุ่ม 下一章 ไม่เปิดให้กด", error);
         else if ("NO_NEXT".equals(error)) call.reject("ไม่พบปุ่มตอนถัดไป", error);
         else if (error != null && error.contains("CAPTCHA")) call.reject(error, "WEBVIEW_REQUIRED");
         else if (error != null) call.reject(error);

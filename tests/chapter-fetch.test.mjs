@@ -156,7 +156,7 @@ function queueFixture({ seed = 'pending', stop = false, dest = {}, fail = false 
 
 test('continuous import saves the seed and follows nonsequential JS destinations to the end', async () => {
   const f = queueFixture();
-  assert.match(await f.run(0), /ล่าสุด/);
+  assert.match(await f.run(0), /ยังเปิดตอนถัดไปไม่ได้/);
   assert.deepEqual(f.rows.map(c => c.url), [81, 42, 700].map(link));
   assert.deepEqual(f.rows.map(c => c.order), [0, 1, 2]);
   assert.deepEqual(f.counts, [0, 1, 2]);
@@ -209,9 +209,9 @@ test('Android invokes only an enabled #pb_next on a loaded non-challenge page', 
   assert.equal(run(), 'blocked');
   document.body.id = '';
   btn.disabled = true;
-  assert.equal(run(), 'end');
+  assert.equal(run(), 'disabled');
   btn.remove();
-  assert.equal(run(), 'end');
+  assert.equal(run(), 'missing');
   assert.equal(clicks, 1);
   dom.window.close();
 });
@@ -290,4 +290,59 @@ test('timeout recovery rejects same chapter or foreign book and does not prompt 
   code = 'RATE_LIMITED';
   await assert.rejects(run(), /RATE_LIMITED/);
   assert.equal(attempts, 2);
+});
+
+test('Android scrolls to a lazy footer and clicks a visible text-only 下一章 instead of a hidden duplicate', () => {
+  const java = readFileSync('packages/capacitor-browser-fetch/android/src/main/java/com/blackzecond/novelcrawler/browserfetch/BrowserFetchPlugin.java', 'utf8');
+  const check = java.split('String PAGE_CHECK =')[1].split('@PluginMethod')[0].trim().slice(0, -1);
+  const expression = java.split('String SHUBA_NEXT =')[1].split('private void startBackgroundPrefetch')[0].trim().slice(0, -1);
+  const script = vm.runInNewContext(expression, { PAGE_CHECK: vm.runInNewContext(check) });
+  const dom = new JSDOM('<body><button id="pb_next" hidden>下一章</button><nav>上一章 目录</nav></body>', {url:link(81)});
+  const {document, location, Element} = dom.window;
+  Object.defineProperty(document, 'readyState', { value: 'complete' });
+  Object.defineProperty(document.documentElement, 'scrollHeight', { value: 900 });
+  Element.prototype.getClientRects = () => [{}];
+  document.body.innerText = 'text';
+  const run = () => vm.runInNewContext(script, {document, location, URL});
+  const clicks = [];
+  document.addEventListener('click', event => { event.preventDefault(); clicks.push(event.target.closest('[data-key]')?.dataset.key); });
+  assert.equal(run(), 'hidden');
+  assert.equal(document.documentElement.scrollTop, 900);
+  const nav = document.querySelector('nav');
+  for (const html of [
+    '<span data-key="next" role="link">下 一 章 »</span>',
+    '<div><span data-key="next">下一章</span></div>',
+    '<a data-key="next" href="javascript:;"><span>下一章</span></a>',
+    '<button data-key="next" aria-label="下一章">→</button>',
+    '<div data-key="next" role="button"><i>下</i>一章</div>',
+  ]) {
+    nav.innerHTML = html + '<a href="https://example.org/">下一章</a><button>下一頁</button><a href="/read/7/42">下一章</a>';
+    clicks.length = 0;
+    assert.equal(run(), 'clicked');
+    assert.deepEqual(clicks, ['next']);
+  }
+  nav.innerHTML = '<button>上一章</button><button>下一頁</button><span>下一章精彩預告</span>';
+  clicks.length = 0;
+  document.querySelector('[hidden]').remove();
+  assert.equal(run(), 'missing');
+  assert.deepEqual(clicks, []);
+  dom.window.close();
+});
+
+test('existing APK can resume an explicit queue after NO_NEXT, while silent prefetch never prompts', async () => {
+  for (const code of ['NO_NEXT', 'NEXT_HIDDEN', 'NEXT_DISABLED']) {
+    const opened = [];
+    const api = load('lib/chapterFetch.ts', {
+      ...shuba,
+      nextShubaPage: async () => { throw Object.assign(Error('ไม่พบปุ่มตอนถัดไป'), {code}); },
+      fetchWithNativeBrowser: async from => { opened.push(from); return {url: link(42), html: 'next'}; },
+    }, async () => Response.json(ok));
+    const background = await api.followShubaButton(link(81), 'prefetch', () => true, () => assert.fail());
+    assert.equal(background, null);
+    assert.equal(await api.followShubaButton(link(81), 'queue', () => true, () => false), null);
+    assert.deepEqual(opened, []);
+    const chapter = await api.followShubaButton(link(81), 'queue', () => true, () => true);
+    assert.deepEqual(opened, [link(81)]);
+    assert.equal(chapter.url, link(42));
+  }
 });

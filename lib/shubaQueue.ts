@@ -39,7 +39,7 @@ export async function runShubaQueue(
     if (!current()) return;
     const clicked = href ? null : await followShubaButton(last.url, 'queue', current, confirmAdvance);
     if (!current()) return;
-    if (!href && !clicked) return 'ไม่พบปุ่มตอนถัดไปหรือถึงตอนล่าสุดแล้ว';
+    if (!href && !clicked) return 'หยุดเพราะยังเปิดตอนถัดไปไม่ได้';
     const next = nextInBook(last.url, href || clicked!.url);
     if (known.has(next.chapter)) return 'พบตอนที่อยู่ในโปรเจกต์แล้ว จึงหยุดเพื่อป้องกันการวนซ้ำ';
     const data = clicked?.data ?? await fetchChapterContent(next.url, id, 'queue', false, current);
