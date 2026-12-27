@@ -346,3 +346,80 @@ test('existing APK can resume an explicit queue after NO_NEXT, while silent pref
     assert.equal(chapter.url, link(42));
   }
 });
+
+test('book 339477 uses the verified +4 sequence only for matching chapter headings and IDs', () => {
+  for (const [no, id] of [[1, 1635064], [50, 1635260], [54, 1635276], [55, 1635280], [56, 1635284]]) {
+    assert.deepEqual(shuba.shubaDirectNext(link(id) + '?x=1#top', '第 ' + no + ' 章 title'),
+      { number: no + 1, url: link(id + 4) });
+  }
+  assert.equal(shuba.shubaDirectNext(link(1635276), '第５４章').url, link(1635280));
+  for (const [from, title] of [
+    [link(1635276), '第51章'], [link(1635275), '第54章'], [link(1635276), '番外'],
+    [link(1635276).replace('339477', '339478'), '第54章'],
+    [link(1635276).replace('69shuba.tw', 'other.org'), '第54章'],
+  ]) assert.equal(shuba.shubaDirectNext(from, title), null);
+});
+
+function directQueueFixture({ titleFor = n => '第' + n + '章', sameBody = false, stopAt, href } = {}) {
+  const rows = [1, 50, 51, 52, 53, 54].map((n, order) => ({
+    url: link(1635064 + (n - 1) * 4), title: '第' + n + '章', id: 'ch' + n, order, status: 'translated',
+  }));
+  const calls = [];
+  let active = true;
+  const store = {
+    getProject: async () => ({ sourceUrl: 'https://69shuba.tw/indexlist/339477/', chapters: rows }),
+    getChapterContent: async (_, id) => ({ ...rows.find(c => c.id === id), readerContent: '<p>54</p>' }),
+    ensureChapter: async (_, item) => {
+      const chapter = { ...item, id: 'next' + item.order, status: 'pending' };
+      rows.push(chapter);
+      return chapter;
+    },
+    updateChapter: async (_, id, patch) => Object.assign(rows.find(c => c.id === id), patch),
+  };
+  const { runShubaQueue } = load('lib/shubaQueue.ts', {
+    ...shuba,
+    fetchChapterContent: async (url, id, mode) => {
+      assert.equal(mode, 'queue');
+      assert.equal(id, 'p');
+      calls.push(url);
+      const n = (Number(shuba.shubaPage(url).chapter) - 1635064) / 4 + 1;
+      if (n === stopAt) active = false;
+      return { title: titleFor(n), content: '<p>' + (sameBody ? 54 : n) + '</p>', textContent: String(n),
+        nextButton: true, nextUrl: href ?? null };
+    },
+    followShubaButton: () => assert.fail('unexpected Next button click'),
+  });
+  return { rows, calls, run: limit => runShubaQueue(store, 'p', limit, () => active, () => {}, async () => {}) };
+}
+
+test('resume from 54 and save ten new chapters without a click or reloading the seed', async () => {
+  const q = directQueueFixture();
+  await q.run(10);
+  assert.equal(q.calls.length, 10);
+  assert.deepEqual(q.calls.slice(0, 3), [1635280, 1635284, 1635288].map(link));
+  assert.equal(q.rows[5].status, 'translated');
+  assert.equal(q.rows.length, 16);
+  assert.equal(q.rows.at(-1).title, '第64章');
+  assert.equal(q.rows.at(-1).order, 15);
+  assert.ok(q.rows.slice(6).every(c => c.status === 'fetched'));
+});
+test('a guessed URL never writes wrong, unnumbered, repeated or cancelled content', async () => {
+  for (const bad of ['第56章', '第54章', '目錄', '']) {
+    const q = directQueueFixture({ titleFor: () => bad });
+    await assert.rejects(q.run(10), /ต้องการตอนที่ 55/);
+    assert.equal(q.rows.length, 6);
+    assert.deepEqual(q.calls, [link(1635280)]);
+  }
+  const dup = directQueueFixture({ sameBody: true });
+  await assert.rejects(dup.run(10), /เนื้อหาซ้ำ/);
+  assert.equal(dup.rows.length, 6);
+  const cancelled = directQueueFixture({ stopAt: 56 });
+  await cancelled.run(10);
+  assert.equal(cancelled.rows.at(-1).title, '第55章');
+});
+test('a real same-book next link takes precedence if the site changes the sequence', async () => {
+  const q = directQueueFixture({ href: link(2000001), titleFor: n => n === 55 ? '第55章' : '第56章' });
+  await q.run(2);
+  assert.deepEqual(q.calls, [link(1635280), link(2000001)]);
+  assert.equal(q.rows.at(-1).title, '第56章');
+});
